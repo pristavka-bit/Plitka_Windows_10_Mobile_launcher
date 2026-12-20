@@ -1,4 +1,4 @@
-// Плитка: версия 4.3 (исправлен вылет при запуске)
+// Плитка: версия 5.0 (анимация входа как на Lumia 950)
 package com.example.plitka
 
 import android.animation.ValueAnimator
@@ -6,6 +6,7 @@ import android.app.ActivityOptions
 import android.content.*
 import android.graphics.Color
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BitmapShader
@@ -75,6 +76,53 @@ class TileVH(
 }
 
 class RowVH(v: View, val icon: ImageView, val label: TextView) : RecyclerView.ViewHolder(v)
+
+private fun seg(t: Float, a: Float, b: Float) = ((t - a) / (b - a)).coerceIn(0f, 1f)
+private fun smooth(x: Float) = x * x * (3f - 2f * x)
+
+/**
+ * Вход как на Lumia 950 (Windows Hello): значок «глаз» (зрачок и веко) смотрит около секунды,
+ * веко поворачивается на 180°, зрачок раздваивается, получается смайлик, он подмигивает.
+ * time — миллисекунды с начала анимации.
+ */
+class HelloView(c: Context) : View(c) {
+    var time = 0f
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val box = RectF()
+
+    override fun onDraw(cv: Canvas) {
+        val t = time
+        val appear = smooth(seg(t, 0f, 300f))
+        val breath = if (t < 1400f) 1f + 0.05f * sin(t / 1400f * 2f * PI.toFloat() * 1.5f) else 1f
+        val antic = smooth(seg(t, 1400f, 1550f))      // небольшой «замах» веком
+        val turn = smooth(seg(t, 1550f, 2050f))       // поворот века и превращение в смайлик
+        val rot = -20f * antic + 200f * turn
+        val wink = smooth(seg(t, 2500f, 2650f)) - smooth(seg(t, 2650f, 2800f))
+        val k = minOf(width, height) / 100f * (0.85f + 0.15f * appear) * breath
+        cv.save()
+        cv.translate(width / 2f, height / 2f)
+        cv.scale(k, k)
+        p.style = Paint.Style.FILL
+        p.color = Color.argb((255 * appear).toInt(), 255, 255, 255)
+        val ey = 2f - 11f * turn
+        val er = 8f - 2f * turn
+        cv.drawCircle(-16f * turn, ey, er, p)                     // зрачок = левый глаз
+        val w = 2f * er + 10f * wink
+        val h = 2f * er * (1f - 0.65f * wink)
+        box.set(16f * turn - w / 2f, ey - h / 2f, 16f * turn + w / 2f, ey + h / 2f)
+        cv.drawRoundRect(box, h / 2f, h / 2f, p)                  // правый глаз (подмигивает)
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = 6f
+        p.strokeCap = Paint.Cap.ROUND
+        val r = 20f - 3f * turn
+        box.set(-r, 2f - r, r, 2f + r)
+        cv.save()
+        cv.rotate(rot, 0f, 2f)
+        cv.drawArc(box, -145f, 110f, false, p)                    // веко, затем улыбка
+        cv.restore()
+        cv.restore()
+    }
+}
 
 /** «Радужка»: фото (или нарисованный глаз) в круге, волны и линия сканирования. */
 class IrisView(c: Context) : View(c) {
@@ -567,9 +615,18 @@ class MainActivity : AppCompatActivity() {
                 if (!prefs.contains("pin_hash")) askPin { buildSettings() } else buildSettings()
             }
         ))
-        col.addView(text("Фото радужки", 14f).apply { setPadding(0, dp(16), 0, dp(8)) })
+        val style = prefs.getString("iris_style", "lumia")
+        col.addView(text("Анимация входа", 14f).apply { setPadding(0, dp(16), 0, dp(8)) })
+        col.addView(chips(
+            chip("Как на Lumia", style != "photo") { prefs.edit().putString("iris_style", "lumia").apply(); buildSettings() },
+            chip("С фото радужки", style == "photo") { prefs.edit().putString("iris_style", "photo").apply(); buildSettings() }
+        ))
+        col.addView(text("Фото радужки (для стиля «С фото»)", 14f).apply { setPadding(0, dp(16), 0, dp(8)) })
         val irisRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        irisRow.addView(IrisView(this).apply { bitmap = irisBitmap(); ringColor = accent; done = 1f }, LinearLayout.LayoutParams(dp(96), dp(96)))
+        val prevBox = FrameLayout(this).apply { setBackgroundColor(Color.parseColor("#1B3A5C")) }
+        if (style == "photo") prevBox.addView(IrisView(this).apply { bitmap = irisBitmap(); ringColor = accent; done = 1f }, FrameLayout.LayoutParams(MP, MP))
+        else prevBox.addView(HelloView(this).apply { time = 2300f }, FrameLayout.LayoutParams(MP, MP))
+        irisRow.addView(prevBox, LinearLayout.LayoutParams(dp(96), dp(96)))
         irisRow.addView(chips(
             chip("Выбрать фото", false) { pickIris.launch("image/*") },
             chip("Убрать", false) { File(filesDir, "iris.jpg").delete(); irisBmp = null; buildSettings() }
@@ -996,6 +1053,7 @@ class MainActivity : AppCompatActivity() {
         private val nameTv = TextView(c).apply { textSize = 30f; typeface = thin; setTextColor(Color.WHITE); gravity = Gravity.CENTER }
         private val devTv = TextView(c).apply { textSize = 14f; setTextColor(Color.argb(180, 255, 255, 255)); gravity = Gravity.CENTER }
         private val iris = IrisView(c)
+        private val hello = HelloView(c)
         private val status = TextView(c).apply { textSize = 18f; typeface = thin; setTextColor(Color.WHITE); gravity = Gravity.CENTER }
         private val dots = LinearLayout(c).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
         private val keypad = GridLayout(c).apply { columnCount = 3 }
@@ -1029,6 +1087,7 @@ class MainActivity : AppCompatActivity() {
             this@MainActivity.handler.removeCallbacks(scanDone); this@MainActivity.handler.removeCallbacks(doUnlock)
             col.animate().cancel(); sign.animate().cancel(); hint.animate().cancel()
             state = 0; entered.clear()
+            hello.time = 0f; status.alpha = 1f
             rotationY = 0f; alpha = 1f
             col.translationY = 0f; col.alpha = 1f; hint.alpha = 1f; hint.visibility = View.VISIBLE
             sign.visibility = View.GONE
@@ -1043,7 +1102,10 @@ class MainActivity : AppCompatActivity() {
             val pin = pinMode()
             nameTv.text = prefs.getString("user", "Пользователь")
             devTv.text = prefs.getString("device", Build.MODEL)
-            iris.visibility = if (pin) View.GONE else View.VISIBLE
+            val lumia = !pin && prefs.getString("iris_style", "lumia") != "photo"
+            hello.visibility = if (lumia) View.VISIBLE else View.GONE
+            nameTv.visibility = if (lumia) View.GONE else View.VISIBLE
+            iris.visibility = if (pin || lumia) View.GONE else View.VISIBLE
             dots.visibility = if (pin) View.VISIBLE else View.GONE
             keypad.visibility = dots.visibility
             entered.clear(); updateDots()
@@ -1055,15 +1117,31 @@ class MainActivity : AppCompatActivity() {
         }
 
         private fun startScan() {
-            status.text = "Распознавание…"
-            iris.bitmap = irisBitmap(); iris.ringColor = accent; iris.done = 0f; iris.flash = 0f
             anim?.cancel()
-            anim = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 1100; repeatCount = ValueAnimator.INFINITE; interpolator = LinearInterpolator()
-                addUpdateListener { iris.phase = it.animatedValue as Float; iris.invalidate() }
-                start()
+            if (prefs.getString("iris_style", "lumia") == "photo") {
+                status.text = "Распознавание…"
+                iris.bitmap = irisBitmap(); iris.ringColor = accent; iris.done = 0f; iris.flash = 0f
+                anim = ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = 1100; repeatCount = ValueAnimator.INFINITE; interpolator = LinearInterpolator()
+                    addUpdateListener { iris.phase = it.animatedValue as Float; iris.invalidate() }
+                    start()
+                }
+                this@MainActivity.handler.postDelayed(scanDone, 2300)
+            } else {
+                status.text = "Здравствуйте, ${prefs.getString("user", "Пользователь")}"
+                status.alpha = 0f
+                hello.time = 0f
+                anim = ValueAnimator.ofFloat(0f, 3300f).apply {
+                    duration = 3300; interpolator = LinearInterpolator()
+                    addUpdateListener {
+                        val t = it.animatedValue as Float
+                        hello.time = t; hello.invalidate()
+                        status.alpha = smooth(seg(t, 1500f, 1900f))
+                    }
+                    start()
+                }
+                this@MainActivity.handler.postDelayed(doUnlock, 3300)
             }
-            this@MainActivity.handler.postDelayed(scanDone, 2300)
         }
 
         private fun updateDots() {
@@ -1144,6 +1222,7 @@ class MainActivity : AppCompatActivity() {
             addView(col, FrameLayout.LayoutParams(MP, WC))
             addView(hint, FrameLayout.LayoutParams(MP, WC, Gravity.BOTTOM).apply { bottomMargin = dp(36) })
             sign.addView(nameTv); sign.addView(devTv)
+            sign.addView(hello, LinearLayout.LayoutParams(dp(160), dp(160)).apply { topMargin = dp(40) })
             sign.addView(iris, LinearLayout.LayoutParams(dp(220), dp(220)).apply { topMargin = dp(36) })
             sign.addView(status, LinearLayout.LayoutParams(WC, WC).apply { topMargin = dp(12) })
             sign.addView(dots, LinearLayout.LayoutParams(WC, WC).apply { topMargin = dp(28) })
