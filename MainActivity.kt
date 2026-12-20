@@ -1,4 +1,4 @@
-// Плитка: версия 4 (экран блокировки, радужка, ПИН-код)
+// Плитка: версия 4.1 (исправлена сборка)
 package com.example.plitka
 
 import android.animation.ValueAnimator
@@ -211,7 +211,7 @@ class TileLayoutManager(
     }
 
     private fun layoutVisible(recycler: RecyclerView.Recycler) {
-        detachAndScrollAttachedViews(recycler)
+        detachAndScrapAttachedViews(recycler)
         for (i in rects.indices) {
             val r = rects[i]
             val top = paddingTop + r.top - scrollY
