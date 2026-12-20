@@ -1,4 +1,4 @@
-// Плитка: версия 4.1 (исправлена сборка)
+// Плитка: версия 4.2 (показ ошибок при вылете)
 package com.example.plitka
 
 import android.animation.ValueAnimator
@@ -277,6 +277,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var backdrop: View
     private lateinit var lock: LockView
     private var needLock = false
+    private var ready = false
     private var irisBmp: Bitmap? = null
     private val pickIris = registerForActivityResult(ActivityResultContracts.GetContent()) { uri -> if (uri != null) saveIris(uri) }
     private val screenReceiver = object : BroadcastReceiver() {
@@ -293,8 +294,47 @@ class MainActivity : AppCompatActivity() {
         if (a == "system" && Build.VERSION.SDK_INT >= 31) resources.getColor(android.R.color.system_accent1_600, theme)
         else Color.parseColor(if (a == "system") palette[0] else a)
 
+    /** Ловим вылет и сохраняем текст ошибки, чтобы показать его при следующем запуске. */
+    override fun attachBaseContext(base: Context) {
+        super.attachBaseContext(base)
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            try {
+                File(filesDir, "crash.txt").writeText("Android ${Build.VERSION.SDK_INT}, ${Build.MODEL}\n" + e.stackTraceToString())
+            } catch (_: Throwable) {}
+            prev?.uncaughtException(t, e)
+        }
+    }
+
+    private fun showCrash(report: String) {
+        val title = TextView(this).apply {
+            text = "Плитка завершилась с ошибкой"; textSize = 20f; setTextColor(Color.WHITE); setPadding(dp(12), dp(16), dp(12), dp(4))
+        }
+        val tv = TextView(this).apply {
+            text = report.take(7000); textSize = 11f; typeface = Typeface.MONOSPACE
+            setTextColor(Color.WHITE); setTextIsSelectable(true); setPadding(dp(12), dp(8), dp(12), dp(12))
+        }
+        val copy = Button(this).apply {
+            text = "Копировать ошибку"
+            setOnClickListener {
+                (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("crash", report))
+                Toast.makeText(this@MainActivity, "Скопировано", Toast.LENGTH_SHORT).show()
+            }
+        }
+        val again = Button(this).apply {
+            text = "Запустить снова"
+            setOnClickListener { File(filesDir, "crash.txt").delete(); recreate() }
+        }
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.BLACK) }
+        col.addView(title); col.addView(copy); col.addView(again)
+        col.addView(ScrollView(this).apply { addView(tv) }, LinearLayout.LayoutParams(MP, 0, 1f))
+        setContentView(col)
+    }
+
     override fun onCreate(s: Bundle?) {
         super.onCreate(s)
+        val crashFile = File(filesDir, "crash.txt")
+        if (crashFile.exists()) { showCrash(crashFile.readText()); return }
         loadPrefs(); loadApps(); loadTiles()
         val pad = dp(10)
 
@@ -357,10 +397,12 @@ class MainActivity : AppCompatActivity() {
         ContextCompat.registerReceiver(this, screenReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         tilesRv.doOnLayout { playIn(tilesRv) }   // плитки «въезжают» при запуске
+        ready = true
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)   // кнопка «Домой»
+        if (!ready) return
         if (lock.visibility == View.VISIBLE) { lock.goBack(); return }
         if (settingsView.visibility == View.VISIBLE) hideSettings()
         if (editing) setEditing(false)
@@ -369,12 +411,16 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (!ready) return
         handler.post(ticker)
         awayRv?.let { playIn(it); awayRv = null }   // возврат плиток после закрытия приложения
         if (needLock && prefs.getBoolean("lock_on", false) && lock.visibility != View.VISIBLE) showLock()
     }
     override fun onPause() { super.onPause(); handler.removeCallbacks(ticker) }
-    override fun onDestroy() { super.onDestroy(); unregisterReceiver(pkgReceiver); unregisterReceiver(screenReceiver) }
+    override fun onDestroy() {
+        super.onDestroy()
+        if (ready) { unregisterReceiver(pkgReceiver); unregisterReceiver(screenReceiver) }
+    }
 
     // ---------- тема ----------
     private fun loadPrefs() {
