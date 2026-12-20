@@ -1,4 +1,4 @@
-// Плитка: версия 5.0 (анимация входа как на Lumia 950)
+// Плитка: версия 5.1 (анимация Lumia сразу на экране блокировки)
 package com.example.plitka
 
 import android.animation.ValueAnimator
@@ -329,7 +329,11 @@ class MainActivity : AppCompatActivity() {
     private var irisBmp: Bitmap? = null
     private val pickIris = registerForActivityResult(ActivityResultContracts.GetContent()) { uri -> if (uri != null) saveIris(uri) }
     private val screenReceiver = object : BroadcastReceiver() {
-        override fun onReceive(c: Context?, i: Intent?) { needLock = true; showLockIfNeeded() }
+        override fun onReceive(c: Context?, i: Intent?) {
+            if (i?.action == Intent.ACTION_SCREEN_ON) {
+                if (ready && lock.visibility == View.VISIBLE && hasWindowFocus()) lock.playIfNeeded()
+            } else { needLock = true; showLockIfNeeded() }
+        }
     }
     private val pkgReceiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context?, i: Intent?) = reload()
@@ -442,7 +446,7 @@ class MainActivity : AppCompatActivity() {
             addAction(Intent.ACTION_PACKAGE_REMOVED); addDataScheme("package")
         }
         ContextCompat.registerReceiver(this, pkgReceiver, f, ContextCompat.RECEIVER_NOT_EXPORTED)
-        ContextCompat.registerReceiver(this, screenReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
+        ContextCompat.registerReceiver(this, screenReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF).apply { addAction(Intent.ACTION_SCREEN_ON) }, ContextCompat.RECEIVER_NOT_EXPORTED)
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         tilesRv.doOnLayout { playIn(tilesRv) }   // плитки «въезжают» при запуске
         ready = true
@@ -462,8 +466,14 @@ class MainActivity : AppCompatActivity() {
         if (!ready) return
         handler.post(ticker)
         awayRv?.let { playIn(it); awayRv = null }   // возврат плиток после закрытия приложения
-        if (needLock && prefs.getBoolean("lock_on", false) && lock.visibility != View.VISIBLE) showLock()
+        if (needLock && prefs.getBoolean("lock_on", false) && lock.visibility != View.VISIBLE) showLock(false)
+        if (lock.visibility == View.VISIBLE) lock.playIfNeeded()
     }
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (ready && hasFocus && lock.visibility == View.VISIBLE) lock.playIfNeeded()
+    }
+
     override fun onPause() { super.onPause(); handler.removeCallbacks(ticker) }
     override fun onDestroy() {
         super.onDestroy()
@@ -669,14 +679,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ---------- экран блокировки ----------
-    private fun showLock() {
+    /** play = true: сразу запустить анимацию (кнопка в настройках); false: ждём, когда экран реально включат. */
+    private fun showLock(play: Boolean = true) {
         if (settingsView.visibility == View.VISIBLE) settingsView.visibility = View.GONE
         lock.reset()
         lock.visibility = View.VISIBLE
         pager.visibility = View.INVISIBLE
+        if (play) lock.playIfNeeded()
     }
 
-    private fun showLockIfNeeded() { if (prefs.getBoolean("lock_on", false)) showLock() }
+    private fun showLockIfNeeded() { if (prefs.getBoolean("lock_on", false)) showLock(false) }
 
     private fun hash(s: String) = MessageDigest.getInstance("SHA-256").digest("plitka:$s".toByteArray())
         .joinToString("") { "%02x".format(it) }
@@ -1044,7 +1056,7 @@ class MainActivity : AppCompatActivity() {
         private var downY = 0f
         private val timeTv = TextView(c).apply { textSize = 84f; typeface = thin; setTextColor(Color.WHITE); includeFontPadding = false }
         private val dateTv = TextView(c).apply { textSize = 22f; typeface = thin; setTextColor(Color.WHITE) }
-        private val col = LinearLayout(c).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(28), dp(96), dp(28), 0) }
+        private val col = LinearLayout(c).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(28), dp(40), dp(28), 0) }
         private val hint = TextView(c).apply { text = "↑\nПроведите вверх"; gravity = Gravity.CENTER; textSize = 14f; setTextColor(Color.WHITE) }
         private val sign = LinearLayout(c).apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
@@ -1054,6 +1066,8 @@ class MainActivity : AppCompatActivity() {
         private val devTv = TextView(c).apply { textSize = 14f; setTextColor(Color.argb(180, 255, 255, 255)); gravity = Gravity.CENTER }
         private val iris = IrisView(c)
         private val hello = HelloView(c)
+        private val helloText = TextView(c).apply { textSize = 22f; typeface = thin; setTextColor(Color.WHITE); gravity = Gravity.CENTER }
+        private var played = false
         private val status = TextView(c).apply { textSize = 18f; typeface = thin; setTextColor(Color.WHITE); gravity = Gravity.CENTER }
         private val dots = LinearLayout(c).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
         private val keypad = GridLayout(c).apply { columnCount = 3 }
@@ -1087,7 +1101,13 @@ class MainActivity : AppCompatActivity() {
             this@MainActivity.handler.removeCallbacks(scanDone); this@MainActivity.handler.removeCallbacks(doUnlock)
             col.animate().cancel(); sign.animate().cancel(); hint.animate().cancel()
             state = 0; entered.clear()
-            hello.time = 0f; status.alpha = 1f
+            status.alpha = 1f
+            val l = lumiaOn()
+            hello.visibility = if (l) View.VISIBLE else View.GONE
+            helloText.visibility = if (l) View.VISIBLE else View.GONE
+            helloText.alpha = 0f; hello.time = 0f; hello.invalidate()
+            timeTv.setPadding(0, if (l) dp(8) else dp(40), 0, 0)
+            played = false
             rotationY = 0f; alpha = 1f
             col.translationY = 0f; col.alpha = 1f; hint.alpha = 1f; hint.visibility = View.VISIBLE
             sign.visibility = View.GONE
@@ -1097,15 +1117,40 @@ class MainActivity : AppCompatActivity() {
 
         fun goBack() { if (state == 1) reset() }
 
+        /** Лёгкий режим «как на Lumia»: анимация на самом экране блокировки, свайп вверх сразу открывает. */
+        private fun lumiaOn() = !pinMode() && prefs.getString("iris_style", "lumia") != "photo"
+
+        private fun snapBack() {
+            col.animate().translationY(0f).alpha(1f).setDuration(180).start()
+            hint.animate().alpha(1f).setDuration(180).start()
+        }
+
+        /** Запускает анимацию глаза и смайлика сразу, как только экран блокировки виден. */
+        fun playIfNeeded() {
+            if (state != 0 || played || visibility != View.VISIBLE || !lumiaOn()) return
+            played = true
+            anim?.cancel()
+            helloText.text = "Здравствуйте, ${prefs.getString("user", "Пользователь")}"
+            helloText.alpha = 0f
+            hello.time = 0f
+            anim = ValueAnimator.ofFloat(0f, 3300f).apply {
+                duration = 3300; interpolator = LinearInterpolator()
+                addUpdateListener {
+                    val t = it.animatedValue as Float
+                    hello.time = t; hello.invalidate()
+                    helloText.alpha = smooth(seg(t, 1500f, 1900f))
+                }
+                start()
+            }
+        }
+
         private fun enter() {
             state = 1
             val pin = pinMode()
             nameTv.text = prefs.getString("user", "Пользователь")
             devTv.text = prefs.getString("device", Build.MODEL)
-            val lumia = !pin && prefs.getString("iris_style", "lumia") != "photo"
-            hello.visibility = if (lumia) View.VISIBLE else View.GONE
-            nameTv.visibility = if (lumia) View.GONE else View.VISIBLE
-            iris.visibility = if (pin || lumia) View.GONE else View.VISIBLE
+            iris.visibility = if (pin) View.GONE else View.VISIBLE
+            nameTv.visibility = View.VISIBLE
             dots.visibility = if (pin) View.VISIBLE else View.GONE
             keypad.visibility = dots.visibility
             entered.clear(); updateDots()
@@ -1117,31 +1162,15 @@ class MainActivity : AppCompatActivity() {
         }
 
         private fun startScan() {
+            status.text = "Распознавание…"
+            iris.bitmap = irisBitmap(); iris.ringColor = accent; iris.done = 0f; iris.flash = 0f
             anim?.cancel()
-            if (prefs.getString("iris_style", "lumia") == "photo") {
-                status.text = "Распознавание…"
-                iris.bitmap = irisBitmap(); iris.ringColor = accent; iris.done = 0f; iris.flash = 0f
-                anim = ValueAnimator.ofFloat(0f, 1f).apply {
-                    duration = 1100; repeatCount = ValueAnimator.INFINITE; interpolator = LinearInterpolator()
-                    addUpdateListener { iris.phase = it.animatedValue as Float; iris.invalidate() }
-                    start()
-                }
-                this@MainActivity.handler.postDelayed(scanDone, 2300)
-            } else {
-                status.text = "Здравствуйте, ${prefs.getString("user", "Пользователь")}"
-                status.alpha = 0f
-                hello.time = 0f
-                anim = ValueAnimator.ofFloat(0f, 3300f).apply {
-                    duration = 3300; interpolator = LinearInterpolator()
-                    addUpdateListener {
-                        val t = it.animatedValue as Float
-                        hello.time = t; hello.invalidate()
-                        status.alpha = smooth(seg(t, 1500f, 1900f))
-                    }
-                    start()
-                }
-                this@MainActivity.handler.postDelayed(doUnlock, 3300)
+            anim = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 1100; repeatCount = ValueAnimator.INFINITE; interpolator = LinearInterpolator()
+                addUpdateListener { iris.phase = it.animatedValue as Float; iris.invalidate() }
+                start()
             }
+            this@MainActivity.handler.postDelayed(scanDone, 2300)
         }
 
         private fun updateDots() {
@@ -1203,7 +1232,10 @@ class MainActivity : AppCompatActivity() {
                 }
                 MotionEvent.ACTION_UP -> {
                     val dy = e.rawY - downY
-                    if (dy < -dp(110) || abs(dy) < dp(8)) enter()
+                    val swiped = dy < -dp(110)
+                    val tapped = abs(dy) < dp(8)
+                    if (lumiaOn()) { if (swiped) unlock() else snapBack() }
+                    else if (swiped || tapped) enter()
                     else {
                         col.animate().translationY(0f).alpha(1f).setDuration(180).start()
                         hint.animate().alpha(1f).setDuration(180).start()
@@ -1218,11 +1250,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         init {
+            col.addView(hello, LinearLayout.LayoutParams(dp(150), dp(150)).apply { gravity = Gravity.CENTER_HORIZONTAL })
+            col.addView(helloText, LinearLayout.LayoutParams(MP, WC).apply { topMargin = -dp(14) })
             col.addView(timeTv); col.addView(dateTv)
             addView(col, FrameLayout.LayoutParams(MP, WC))
             addView(hint, FrameLayout.LayoutParams(MP, WC, Gravity.BOTTOM).apply { bottomMargin = dp(36) })
             sign.addView(nameTv); sign.addView(devTv)
-            sign.addView(hello, LinearLayout.LayoutParams(dp(160), dp(160)).apply { topMargin = dp(40) })
             sign.addView(iris, LinearLayout.LayoutParams(dp(220), dp(220)).apply { topMargin = dp(36) })
             sign.addView(status, LinearLayout.LayoutParams(WC, WC).apply { topMargin = dp(12) })
             sign.addView(dots, LinearLayout.LayoutParams(WC, WC).apply { topMargin = dp(28) })
