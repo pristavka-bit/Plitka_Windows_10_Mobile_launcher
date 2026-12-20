@@ -1,4 +1,4 @@
-// Плитка: версия 5.1 (анимация Lumia сразу на экране блокировки)
+// Плитка: версия 6.0 (центр действий, биометрия Android, вход только после сканирования)
 package com.example.plitka
 
 import android.animation.ValueAnimator
@@ -7,6 +7,17 @@ import android.content.*
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.RectF
+import android.app.NotificationManager
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.location.LocationManager
+import android.os.BatteryManager
+import android.os.CancellationSignal
+import android.os.PowerManager
+import android.provider.MediaStore
+import androidx.core.graphics.PathParser
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BitmapShader
@@ -76,6 +87,43 @@ class TileVH(
 }
 
 class RowVH(v: View, val icon: ImageView, val label: TextView) : RecyclerView.ViewHolder(v)
+
+private const val ICON_CAST = "M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6M2 12a9 9 0 0 1 8 8M2 16a5 5 0 0 1 4 4M2 20h.01"
+private const val ICON_BATT = "M3 7h15v10H3zM18 10h3v4h-3zM7 12h5"
+private const val ICON_TORCH = "M9 3h6v5l-2 3v10h-2V11L9 8z"
+private const val ICON_NOTE = "M5 3h14v18H5zM9 8h6M9 12h6M9 16h3"
+private const val ICON_VPN = "M15 7a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM11 13l-8 8M6 18l2 2"
+private const val ICON_PIN = "M12 21s7-6 7-11a7 7 0 1 0-14 0c0 5 7 11 7 11zM12 7.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z"
+private const val ICON_PLANE = "M21 16v-2l-8-5V3.5a1.5 1.5 0 0 0-3 0V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5z"
+private const val ICON_CAM = "M4 8h4l2-3h4l2 3h4v11H4zM12 10.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7z"
+private const val ICON_DATA = "M4 20v-3M9 20v-6M14 20V9M19 20V4"
+private const val ICON_HOT = "M12 12h.01M7.8 16.2a6 6 0 0 1 0-8.4M16.2 7.8a6 6 0 0 1 0 8.4M4.9 19.1a10 10 0 0 1 0-14.2M19.1 4.9a10 10 0 0 1 0 14.2"
+private const val ICON_MOON = "M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"
+private const val ICON_SUN = "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2"
+private const val ICON_WIFI = "M2 9a15 15 0 0 1 20 0M5 12.5a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0M12 19.5h.01"
+private const val ICON_BT = "M6.5 6.5l11 11L12 23V1l5.5 5.5-11 11"
+private const val ICON_ROT = "M4 8a8 8 0 0 1 14-3M20 4v4h-4M20 16a8 8 0 0 1-14 3M4 20v-4h4"
+private const val ICON_SET = "M4 7h10M18 7h2M4 17h2M10 17h10M16 4v6M8 14v6"
+
+/** Плитка центра действий: подпись, иконка, состояние (включено/нет) и действие по нажатию. */
+private class QTile(val label: String, val icon: String, val state: () -> Boolean, val tap: () -> Unit)
+
+/** Иконка из SVG-пути в клетке 24×24 (обводка). */
+class GlyphView(c: Context, pathData: String) : View(c) {
+    private val path: Path = try { PathParser.createPathFromPathData(pathData) ?: Path() } catch (e: Exception) { Path() }
+    private val out = Path()
+    private val m = Matrix()
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND; color = Color.WHITE
+    }
+    override fun onDraw(cv: Canvas) {
+        val sc = minOf(width, height) / 24f
+        m.setScale(sc, sc)
+        path.transform(m, out)
+        p.strokeWidth = 1.7f * sc
+        cv.drawPath(out, p)
+    }
+}
 
 private fun seg(t: Float, a: Float, b: Float) = ((t - a) / (b - a)).coerceIn(0f, 1f)
 private fun smooth(x: Float) = x * x * (3f - 2f * x)
@@ -326,6 +374,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var lock: LockView
     private var needLock = false
     private var ready = false
+    private lateinit var panel: FrameLayout
+    private lateinit var pTime: TextView
+    private lateinit var pSub: TextView
+    private var panelOpen = false
+    private var panelCollapsed = false
+    private var torchOn = false
+    private var cancelSignal: CancellationSignal? = null
+    private val qViews = mutableListOf<Pair<View, QTile>>()
     private var irisBmp: Bitmap? = null
     private val pickIris = registerForActivityResult(ActivityResultContracts.GetContent()) { uri -> if (uri != null) saveIris(uri) }
     private val screenReceiver = object : BroadcastReceiver() {
@@ -425,10 +481,12 @@ class MainActivity : AppCompatActivity() {
         pager = ViewPager2(this).apply { adapter = Pages(listOf(tilesRv, listRv)) }
         settingsView = ScrollView(this).apply { visibility = View.GONE; isClickable = true }
         backdrop = View(this)
-        val root = FrameLayout(this)
+        val root = GestureRoot(this)
         root.addView(backdrop, FrameLayout.LayoutParams(MP, MP))
         root.addView(pager, FrameLayout.LayoutParams(MP, MP))
         root.addView(settingsView, FrameLayout.LayoutParams(MP, MP))
+        panel = buildPanel()
+        root.addView(panel, FrameLayout.LayoutParams(MP, MP))
         lock = LockView(this)
         root.addView(lock, FrameLayout.LayoutParams(MP, MP))
         setContentView(root)
@@ -436,7 +494,8 @@ class MainActivity : AppCompatActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (lock.visibility == View.VISIBLE) lock.goBack()
+                if (panelOpen) closePanel()
+                else if (lock.visibility == View.VISIBLE) lock.goBack()
                 else if (settingsView.visibility == View.VISIBLE) hideSettings()
                 else if (editing) setEditing(false)
                 else if (pager.currentItem != 0) pager.currentItem = 0
@@ -455,6 +514,7 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)   // кнопка «Домой»
         if (!ready) return
+        if (panelOpen) closePanel()
         if (lock.visibility == View.VISIBLE) { lock.goBack(); return }
         if (settingsView.visibility == View.VISIBLE) hideSettings()
         if (editing) setEditing(false)
@@ -619,17 +679,25 @@ class MainActivity : AppCompatActivity() {
         val mode = prefs.getString("lock_mode", "iris")
         col.addView(text("Способ входа", 14f).apply { setPadding(0, dp(10), 0, dp(8)) })
         col.addView(chips(
-            chip("Радужка (имитация)", mode == "iris") { prefs.edit().putString("lock_mode", "iris").apply(); buildSettings() },
+            chip("Радужка", mode == "iris") { prefs.edit().putString("lock_mode", "iris").apply(); buildSettings() },
             chip("ПИН-код", mode == "pin") {
                 prefs.edit().putString("lock_mode", "pin").apply()
                 if (!prefs.contains("pin_hash")) askPin { buildSettings() } else buildSettings()
-            }
+            },
+            chip("Android", mode == "android") { prefs.edit().putString("lock_mode", "android").apply(); buildSettings() }
         ))
+        col.addView(text("Радужка — имитация. Android — настоящее подтверждение: система сама запросит отпечаток или лицо, что настроено на телефоне.", 12f, Color.parseColor("#8D8D8D")).apply { setPadding(0, dp(6), 0, 0) })
         val style = prefs.getString("iris_style", "lumia")
         col.addView(text("Анимация входа", 14f).apply { setPadding(0, dp(16), 0, dp(8)) })
         col.addView(chips(
             chip("Как на Lumia", style != "photo") { prefs.edit().putString("iris_style", "lumia").apply(); buildSettings() },
             chip("С фото радужки", style == "photo") { prefs.edit().putString("iris_style", "photo").apply(); buildSettings() }
+        ))
+        val after = prefs.getString("lock_after", "swipe")
+        col.addView(text("После сканирования (стиль «Как на Lumia»)", 14f).apply { setPadding(0, dp(16), 0, dp(8)) })
+        col.addView(chips(
+            chip("Ждать свайп", after != "auto") { prefs.edit().putString("lock_after", "swipe").apply(); buildSettings() },
+            chip("Открыть сразу", after == "auto") { prefs.edit().putString("lock_after", "auto").apply(); buildSettings() }
         ))
         col.addView(text("Фото радужки (для стиля «С фото»)", 14f).apply { setPadding(0, dp(16), 0, dp(8)) })
         val irisRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
@@ -640,7 +708,7 @@ class MainActivity : AppCompatActivity() {
         irisRow.addView(chips(
             chip("Выбрать фото", false) { pickIris.launch("image/*") },
             chip("Убрать", false) { File(filesDir, "iris.jpg").delete(); irisBmp = null; buildSettings() }
-        ), LinearLayout.LayoutParams(WC, WC).apply { leftMargin = dp(12) })
+        ).apply { orientation = LinearLayout.VERTICAL }, LinearLayout.LayoutParams(WC, WC).apply { leftMargin = dp(12) })
         col.addView(irisRow)
         col.addView(inputRow("Имя пользователя", "user", "Пользователь"))
         col.addView(inputRow("Название устройства", "device", Build.MODEL))
@@ -649,6 +717,9 @@ class MainActivity : AppCompatActivity() {
             chip("Удалить ПИН", false) { prefs.edit().remove("pin_hash").apply(); buildSettings() }
         ).apply { setPadding(0, dp(16), 0, 0) })
         col.addView(chips(chip("Показать экран блокировки", false) { showLock() }).apply { setPadding(0, dp(16), 0, 0) })
+
+        col.addView(head("Центр действий"))
+        col.addView(sw("Шторка быстрых действий: свайп вниз у верхнего края", prefs.getBoolean("qs_on", true)) { prefs.edit().putBoolean("qs_on", it).apply() })
 
         col.addView(head("Раскладка"))
         col.addView(chips(chip("Сбросить плитки", false) {
@@ -678,10 +749,182 @@ class MainActivity : AppCompatActivity() {
         else settingsView.visibility = View.GONE
     }
 
+    // ---------- центр действий (шторка как в Windows 10 Mobile) ----------
+    private fun canOpenPanel() = ready && !panelOpen && prefs.getBoolean("qs_on", true) &&
+        lock.visibility != View.VISIBLE && settingsView.visibility != View.VISIBLE && !editing
+
+    private fun startSafe(i: Intent) {
+        try { closePanel(); startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+        catch (e: Exception) { Toast.makeText(this, "Не удалось открыть", Toast.LENGTH_SHORT).show() }
+    }
+
+    private fun sysIntent(action: String): () -> Unit = { startSafe(Intent(action)) }
+
+    private fun toggleTorch() {
+        try {
+            val cm = getSystemService(CAMERA_SERVICE) as CameraManager
+            val id = cm.cameraIdList.firstOrNull { cm.getCameraCharacteristics(it).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true }
+            if (id == null) { Toast.makeText(this, "Вспышка не найдена", Toast.LENGTH_SHORT).show(); return }
+            torchOn = !torchOn
+            cm.setTorchMode(id, torchOn)
+        } catch (e: Exception) {
+            torchOn = false
+            Toast.makeText(this, "Не удалось включить фонарик", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun quickTiles(): List<QTile> {
+        fun gs(k: String, d: Int = 0) = try { Settings.Global.getInt(contentResolver, k, d) } catch (e: Exception) { d }
+        fun ss(k: String, d: Int = 0) = try { Settings.System.getInt(contentResolver, k, d) } catch (e: Exception) { d }
+        return listOf(
+            QTile("Подключиться", ICON_CAST, { false }, sysIntent(Settings.ACTION_CAST_SETTINGS)),
+            QTile("Экономия заряда", ICON_BATT, { (getSystemService(POWER_SERVICE) as PowerManager).isPowerSaveMode }, sysIntent(Settings.ACTION_BATTERY_SAVER_SETTINGS)),
+            QTile("Фонарик", ICON_TORCH, { torchOn }, { toggleTorch() }),
+            QTile("Заметка", ICON_NOTE, { false }, { startSafe(Intent("android.intent.action.CREATE_NOTE")) }),
+            QTile("Виртуальная сеть (VPN)", ICON_VPN, { false }, sysIntent(Settings.ACTION_VPN_SETTINGS)),
+            QTile("Расположение", ICON_PIN, { (getSystemService(LOCATION_SERVICE) as LocationManager).isLocationEnabled }, sysIntent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)),
+            QTile("Режим «В самолёте»", ICON_PLANE, { gs(Settings.Global.AIRPLANE_MODE_ON) == 1 }, sysIntent(Settings.ACTION_AIRPLANE_MODE_SETTINGS)),
+            QTile("Камера", ICON_CAM, { false }, { startSafe(Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)) }),
+            QTile("Передача данных", ICON_DATA, { false }, sysIntent(Settings.ACTION_WIRELESS_SETTINGS)),
+            QTile("Мобильный хот-спот", ICON_HOT, { false }, sysIntent(Settings.ACTION_WIRELESS_SETTINGS)),
+            QTile("Выключено", ICON_MOON, { (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL }, sysIntent(Settings.ACTION_ZEN_MODE_PRIORITY_SETTINGS)),
+            QTile("Автоматическая яркость", ICON_SUN, { ss(Settings.System.SCREEN_BRIGHTNESS_MODE) == 1 }, sysIntent(Settings.ACTION_DISPLAY_SETTINGS)),
+            QTile("Wi-Fi", ICON_WIFI, { gs("wifi_on") != 0 }, sysIntent(Settings.ACTION_WIFI_SETTINGS)),
+            QTile("Bluetooth", ICON_BT, { gs("bluetooth_on") != 0 }, sysIntent(Settings.ACTION_BLUETOOTH_SETTINGS)),
+            QTile("Блокировка вращения", ICON_ROT, { ss(Settings.System.ACCELEROMETER_ROTATION, 1) == 0 }, sysIntent(Settings.ACTION_DISPLAY_SETTINGS)),
+            QTile("Все параметры", ICON_SET, { false }, sysIntent(Settings.ACTION_SETTINGS))
+        )
+    }
+
+    private fun buildPanel(): FrameLayout {
+        val p = object : FrameLayout(this) {
+            private var y0 = 0f
+            override fun onInterceptTouchEvent(e: MotionEvent): Boolean {
+                if (e.actionMasked == MotionEvent.ACTION_DOWN) y0 = e.y
+                if (e.actionMasked == MotionEvent.ACTION_MOVE && e.y - y0 < -dp(40)) { closePanel(); return true }
+                return false
+            }
+        }
+        p.setBackgroundColor(Color.argb(250, 0, 0, 0))
+        p.visibility = View.GONE
+        p.isClickable = true
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(8), 0, dp(8), dp(40)) }
+
+        // шапка: сигнал и Wi-Fi слева, время, заряд и дата справа
+        val head = FrameLayout(this)
+        val left = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(8), dp(12), 0, 0) }
+        left.addView(GlyphView(this, ICON_DATA), LinearLayout.LayoutParams(dp(22), dp(22)))
+        left.addView(GlyphView(this, ICON_WIFI), LinearLayout.LayoutParams(dp(22), dp(22)).apply { leftMargin = dp(8) })
+        head.addView(left, FrameLayout.LayoutParams(WC, WC, Gravity.START))
+        val right = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.END; setPadding(0, dp(6), dp(8), 0) }
+        pTime = TextView(this).apply { textSize = 22f; typeface = thin; setTextColor(Color.WHITE); gravity = Gravity.END }
+        pSub = TextView(this).apply { textSize = 13f; setTextColor(Color.argb(200, 255, 255, 255)); gravity = Gravity.END }
+        right.addView(pTime); right.addView(pSub)
+        head.addView(right, FrameLayout.LayoutParams(WC, WC, Gravity.END))
+        col.addView(head, LinearLayout.LayoutParams(MP, WC))
+
+        // быстрые действия 4×4
+        val grid = GridLayout(this).apply { columnCount = 4 }
+        val w = (resources.displayMetrics.widthPixels - dp(16)) / 4 - dp(4)
+        qViews.clear()
+        for (q in quickTiles()) {
+            val t = FrameLayout(this)
+            t.addView(GlyphView(this, q.icon), FrameLayout.LayoutParams(dp(26), dp(26), Gravity.TOP or Gravity.START).apply { setMargins(dp(10), dp(10), 0, 0) })
+            t.addView(TextView(this).apply {
+                text = q.label; textSize = 12f; setTextColor(Color.WHITE); maxLines = 3
+                setPadding(dp(10), 0, dp(6), dp(8))
+            }, FrameLayout.LayoutParams(MP, WC, Gravity.BOTTOM))
+            t.setOnClickListener { q.tap(); refreshPanel() }
+            grid.addView(t, GridLayout.LayoutParams().apply { width = w; height = (w * 0.78f).toInt(); setMargins(dp(2), dp(2), dp(2), dp(2)) })
+            qViews.add(Pair(t, q))
+        }
+        col.addView(grid, LinearLayout.LayoutParams(WC, WC).apply { topMargin = dp(18) })
+
+        // «Очистить все» и «Свернуть»
+        val row = FrameLayout(this)
+        val clear = TextView(this).apply { text = "Очистить все ✕"; textSize = 17f; setTextColor(accent); setPadding(dp(8), dp(8), dp(8), dp(8)) }
+        clear.setOnClickListener { Toast.makeText(this, "Уведомлений нет", Toast.LENGTH_SHORT).show() }
+        val collapse = TextView(this).apply { text = "Свернуть ▲"; textSize = 17f; setTextColor(accent); setPadding(dp(8), dp(8), dp(8), dp(8)) }
+        collapse.setOnClickListener {
+            panelCollapsed = !panelCollapsed
+            for (i in 4 until grid.childCount) grid.getChildAt(i).visibility = if (panelCollapsed) View.GONE else View.VISIBLE
+            collapse.text = if (panelCollapsed) "Развернуть ▼" else "Свернуть ▲"
+        }
+        row.addView(clear, FrameLayout.LayoutParams(WC, WC, Gravity.START))
+        row.addView(collapse, FrameLayout.LayoutParams(WC, WC, Gravity.END))
+        col.addView(row, LinearLayout.LayoutParams(MP, WC).apply { topMargin = dp(14) })
+        col.addView(TextView(this).apply {
+            text = "Нет новых уведомлений"; textSize = 15f; setTextColor(Color.argb(160, 255, 255, 255)); setPadding(dp(8), dp(24), 0, 0)
+        })
+        p.addView(col, FrameLayout.LayoutParams(MP, WC))
+
+        // нижняя полоса: нажатие или свайп вверх закрывает шторку
+        val handle = FrameLayout(this).apply { setBackgroundColor(accent) }
+        handle.addView(TextView(this).apply { text = "≡"; textSize = 18f; setTextColor(Color.WHITE); gravity = Gravity.CENTER }, FrameLayout.LayoutParams(MP, MP))
+        handle.setOnClickListener { closePanel() }
+        p.addView(handle, FrameLayout.LayoutParams(MP, dp(28), Gravity.BOTTOM))
+        return p
+    }
+
+    private fun refreshPanel() {
+        pTime.text = fmt("HH:mm")
+        val bi = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val pct = if (bi == null) 0 else bi.getIntExtra(BatteryManager.EXTRA_LEVEL, 0) * 100 / maxOf(1, bi.getIntExtra(BatteryManager.EXTRA_SCALE, 100))
+        pSub.text = "$pct%   ${fmt("dd.MM")}"
+        for ((v, q) in qViews) {
+            val on = try { q.state() } catch (e: Exception) { false }
+            v.setBackgroundColor(if (on) accent else Color.parseColor("#333333"))
+        }
+    }
+
+    private fun openPanel() {
+        if (panelOpen) return
+        panelOpen = true
+        refreshPanel()
+        panel.animate().cancel()
+        panel.visibility = View.VISIBLE
+        if (animOn()) {
+            panel.translationY = -resources.displayMetrics.heightPixels.toFloat()
+            panel.animate().translationY(0f).setDuration(240).setInterpolator(DecelerateInterpolator()).start()
+        } else panel.translationY = 0f
+    }
+
+    private fun closePanel() {
+        if (!panelOpen) return
+        panelOpen = false
+        panel.animate().cancel()
+        if (animOn()) panel.animate().translationY(-resources.displayMetrics.heightPixels.toFloat()).setDuration(200)
+            .setInterpolator(AccelerateInterpolator()).withEndAction { panel.visibility = View.GONE }.start()
+        else panel.visibility = View.GONE
+    }
+
+    // ---------- системная биометрия (отпечаток или лицо, что настроено в Android) ----------
+    private fun askSystemAuth(onOk: () -> Unit, onEnd: () -> Unit) {
+        if (Build.VERSION.SDK_INT < 30) {
+            Toast.makeText(this, "Нужен Android 11 или новее", Toast.LENGTH_SHORT).show(); onOk(); return
+        }
+        val auth = BiometricManager.Authenticators.BIOMETRIC_WEAK or BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        val bm = getSystemService(BiometricManager::class.java)
+        if (bm == null || bm.canAuthenticate(auth) != BiometricManager.BIOMETRIC_SUCCESS) {
+            Toast.makeText(this, "Отпечаток или лицо не настроены в системе: экран блокировки пропущен", Toast.LENGTH_LONG).show()
+            onOk(); return
+        }
+        val prompt = BiometricPrompt.Builder(this)
+            .setTitle("Плитка").setSubtitle("Подтвердите, что это вы")
+            .setAllowedAuthenticators(auth).build()
+        val signal = CancellationSignal()
+        cancelSignal = signal
+        prompt.authenticate(signal, mainExecutor, object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) { onOk() }
+            override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) { onEnd() }
+        })
+    }
+
     // ---------- экран блокировки ----------
     /** play = true: сразу запустить анимацию (кнопка в настройках); false: ждём, когда экран реально включат. */
     private fun showLock(play: Boolean = true) {
         if (settingsView.visibility == View.VISIBLE) settingsView.visibility = View.GONE
+        closePanel()
         lock.reset()
         lock.visibility = View.VISIBLE
         pager.visibility = View.INVISIBLE
@@ -851,6 +1094,7 @@ class MainActivity : AppCompatActivity() {
         override fun run() {
             n++
             if (lock.visibility == View.VISIBLE && lock.state == 0) lock.refresh()
+            if (panelOpen) refreshPanel()
             holders().forEach { vh ->
                 val p = vh.bindingAdapterPosition
                 if (p >= 0) setTexts(vh, tiles[p])
@@ -1048,6 +1292,32 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** Корневой контейнер: свайп вниз от верхнего края открывает центр действий. */
+    inner class GestureRoot(c: Context) : FrameLayout(c) {
+        private var sx = 0f
+        private var sy = 0f
+        private var armed = false
+        override fun dispatchTouchEvent(e: MotionEvent): Boolean {
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { sx = e.x; sy = e.y; armed = sy < dp(80) && canOpenPanel() }
+                MotionEvent.ACTION_MOVE -> if (armed) {
+                    val dy = e.y - sy
+                    if (dy > dp(28) && dy > abs(e.x - sx) * 1.5f) {
+                        armed = false
+                        val cancel = MotionEvent.obtain(e)
+                        cancel.action = MotionEvent.ACTION_CANCEL
+                        super.dispatchTouchEvent(cancel)
+                        cancel.recycle()
+                        openPanel()
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> armed = false
+            }
+            return super.dispatchTouchEvent(e)
+        }
+    }
+
     /** Экран блокировки: время и дата, свайп вверх, затем радужка (имитация) или ПИН-код. */
     inner class LockView(c: Context) : FrameLayout(c) {
         var state = 0                       // 0 — экран блокировки, 1 — вход
@@ -1068,6 +1338,7 @@ class MainActivity : AppCompatActivity() {
         private val hello = HelloView(c)
         private val helloText = TextView(c).apply { textSize = 22f; typeface = thin; setTextColor(Color.WHITE); gravity = Gravity.CENTER }
         private var played = false
+        private var prompting = false
         private val status = TextView(c).apply { textSize = 18f; typeface = thin; setTextColor(Color.WHITE); gravity = Gravity.CENTER }
         private val dots = LinearLayout(c).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
         private val keypad = GridLayout(c).apply { columnCount = 3 }
@@ -1108,6 +1379,9 @@ class MainActivity : AppCompatActivity() {
             helloText.alpha = 0f; hello.time = 0f; hello.invalidate()
             timeTv.setPadding(0, if (l) dp(8) else dp(40), 0, 0)
             played = false
+            prompting = false
+            cancelSignal?.cancel()
+            hint.text = if (androidOn()) "↑\nПроведите вверх, чтобы подтвердить личность" else "↑\nПроведите вверх"
             rotationY = 0f; alpha = 1f
             col.translationY = 0f; col.alpha = 1f; hint.alpha = 1f; hint.visibility = View.VISIBLE
             sign.visibility = View.GONE
@@ -1118,16 +1392,30 @@ class MainActivity : AppCompatActivity() {
         fun goBack() { if (state == 1) reset() }
 
         /** Лёгкий режим «как на Lumia»: анимация на самом экране блокировки, свайп вверх сразу открывает. */
-        private fun lumiaOn() = !pinMode() && prefs.getString("iris_style", "lumia") != "photo"
+        private fun androidOn() = prefs.getString("lock_mode", "iris") == "android"
+        private fun lumiaOn() = !pinMode() && !androidOn() && prefs.getString("iris_style", "lumia") != "photo"
 
         private fun snapBack() {
             col.animate().translationY(0f).alpha(1f).setDuration(180).start()
             hint.animate().alpha(1f).setDuration(180).start()
         }
 
+        /** Системное подтверждение: Android сам спросит отпечаток или лицо. */
+        fun requestBiometric() {
+            if (state != 0 || prompting) return
+            prompting = true
+            askSystemAuth({ prompting = false; unlock() }, { prompting = false })
+        }
+
         /** Запускает анимацию глаза и смайлика сразу, как только экран блокировки виден. */
         fun playIfNeeded() {
-            if (state != 0 || played || visibility != View.VISIBLE || !lumiaOn()) return
+            if (state != 0 || played || visibility != View.VISIBLE) return
+            if (androidOn()) {
+                played = true
+                this@MainActivity.handler.postDelayed({ if (visibility == View.VISIBLE && state == 0) requestBiometric() }, 350)
+                return
+            }
+            if (!lumiaOn()) return
             played = true
             anim?.cancel()
             helloText.text = "Здравствуйте, ${prefs.getString("user", "Пользователь")}"
@@ -1142,6 +1430,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 start()
             }
+            if (prefs.getString("lock_after", "swipe") == "auto") this@MainActivity.handler.postDelayed(doUnlock, 3800)
         }
 
         private fun enter() {
@@ -1234,7 +1523,8 @@ class MainActivity : AppCompatActivity() {
                     val dy = e.rawY - downY
                     val swiped = dy < -dp(110)
                     val tapped = abs(dy) < dp(8)
-                    if (lumiaOn()) { if (swiped) unlock() else snapBack() }
+                    if (androidOn()) { snapBack(); if (swiped || tapped) requestBiometric() }
+                    else if (lumiaOn()) { if (swiped && hello.time >= 3300f) unlock() else snapBack() }
                     else if (swiped || tapped) enter()
                     else {
                         col.animate().translationY(0f).alpha(1f).setDuration(180).start()
