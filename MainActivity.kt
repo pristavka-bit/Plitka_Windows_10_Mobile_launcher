@@ -1,4 +1,4 @@
-// Плитка: версия 4.2 (показ ошибок при вылете)
+// Плитка: версия 4.3 (исправлен вылет при запуске)
 package com.example.plitka
 
 import android.animation.ValueAnimator
@@ -1013,7 +1013,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 start()
             }
-            handler.postDelayed(doUnlock, 1000)
+            this@MainActivity.handler.postDelayed(doUnlock, 1000)
         }
         private val doUnlock = Runnable { unlock() }
 
@@ -1026,7 +1026,7 @@ class MainActivity : AppCompatActivity() {
 
         fun reset() {
             anim?.cancel()
-            handler.removeCallbacks(scanDone); handler.removeCallbacks(doUnlock)
+            this@MainActivity.handler.removeCallbacks(scanDone); this@MainActivity.handler.removeCallbacks(doUnlock)
             col.animate().cancel(); sign.animate().cancel(); hint.animate().cancel()
             state = 0; entered.clear()
             rotationY = 0f; alpha = 1f
@@ -1063,7 +1063,7 @@ class MainActivity : AppCompatActivity() {
                 addUpdateListener { iris.phase = it.animatedValue as Float; iris.invalidate() }
                 start()
             }
-            handler.postDelayed(scanDone, 2300)
+            this@MainActivity.handler.postDelayed(scanDone, 2300)
         }
 
         private fun updateDots() {
@@ -1087,13 +1087,13 @@ class MainActivity : AppCompatActivity() {
             if (entered.length == len) {
                 if (hash(entered.toString()) == prefs.getString("pin_hash", "")) {
                     status.text = "Здравствуйте, ${prefs.getString("user", "Пользователь")}"
-                    handler.postDelayed(doUnlock, 500)
+                    this@MainActivity.handler.postDelayed(doUnlock, 500)
                 } else {
                     status.text = "Неверный ПИН-код"
                     performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                     val s = dp(10).toFloat()
                     ObjectAnimator.ofFloat(dots, "translationX", 0f, -s, s, -s * .7f, s * .7f, 0f).setDuration(350).start()
-                    handler.postDelayed({ entered.clear(); updateDots(); status.text = "Введите ПИН-код" }, 600)
+                    this@MainActivity.handler.postDelayed({ entered.clear(); updateDots(); status.text = "Введите ПИН-код" }, 600)
                 }
             }
         }
@@ -1101,7 +1101,7 @@ class MainActivity : AppCompatActivity() {
         /** Разблокировка: экран «поворачивается» как турникет, плитки въезжают. */
         fun unlock() {
             anim?.cancel()
-            handler.removeCallbacks(scanDone); handler.removeCallbacks(doUnlock)
+            this@MainActivity.handler.removeCallbacks(scanDone); this@MainActivity.handler.removeCallbacks(doUnlock)
             needLock = false
             pager.visibility = View.VISIBLE
             if (animOn()) {
