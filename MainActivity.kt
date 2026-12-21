@@ -1,4 +1,4 @@
-// Плитка: версия 6.0 (центр действий, биометрия Android, вход только после сканирования)
+// Плитка: версия 7.0 (строка состояния, проверка лица камерой, виджеты)
 package com.example.plitka
 
 import android.animation.ValueAnimator
@@ -18,6 +18,28 @@ import android.os.CancellationSignal
 import android.os.PowerManager
 import android.provider.MediaStore
 import androidx.core.graphics.PathParser
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.AlarmManager
+import android.appwidget.AppWidgetHost
+import android.appwidget.AppWidgetHostView
+import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProviderInfo
+import android.content.pm.PackageManager
+import android.graphics.ImageFormat
+import android.graphics.PointF
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraDevice
+import android.media.AudioManager
+import android.media.FaceDetector
+import android.media.ImageReader
+import android.os.HandlerThread
+import android.os.SystemClock
+import android.telephony.TelephonyManager
+import android.util.Size
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import kotlin.math.sqrt
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BitmapShader
@@ -125,6 +147,254 @@ class GlyphView(c: Context, pathData: String) : View(c) {
     }
 }
 
+private const val ANIM_END = 2850f
+private const val ICON_ALARM = "M12 6v6l3 2M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16zM4 4L2 6M20 4l2 2"
+private const val ICON_MUTE = "M18 16H5s2-2 2-7a5 5 0 0 1 8-4M13.7 20a2 2 0 0 1-3.4 0M3 3l18 18"
+
+private fun parsePath(d: String): Path = try { PathParser.createPathFromPathData(d) ?: Path() } catch (e: Exception) { Path() }
+
+/** Своя строка состояния: время слева; будильник, звук, сеть, Wi-Fi и заряд справа. */
+class StatusBarView(c: Context) : View(c) {
+    var timeText = ""
+    var battery = 0
+    var alarm = false
+    var muted = false
+    var wifi = true
+    var signal = 4
+    var ink = Color.WHITE
+    private val tp = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val ip = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val m = Matrix()
+    private val tmp = Path()
+    private val pAlarm = parsePath(ICON_ALARM)
+    private val pMute = parsePath(ICON_MUTE)
+    private val pWifi = parsePath(ICON_WIFI)
+
+    private fun glyph(cv: Canvas, path: Path, left: Float, cy: Float, size: Float) {
+        m.setScale(size / 24f, size / 24f)
+        m.postTranslate(left, cy - size / 2f)
+        path.transform(m, tmp)
+        ip.style = Paint.Style.STROKE
+        ip.strokeCap = Paint.Cap.ROUND
+        ip.strokeJoin = Paint.Join.ROUND
+        ip.strokeWidth = 2f * size / 24f
+        ip.color = ink
+        cv.drawPath(tmp, ip)
+    }
+
+    override fun onDraw(cv: Canvas) {
+        val d = resources.displayMetrics.density
+        val cy = height / 2f
+        tp.style = Paint.Style.FILL
+        tp.color = ink
+        tp.textSize = 15f * d
+        tp.typeface = Typeface.DEFAULT_BOLD
+        tp.textAlign = Paint.Align.LEFT
+        cv.drawText(timeText, 16f * d, cy - (tp.descent() + tp.ascent()) / 2f, tp)
+        var x = width - 16f * d
+        val bw = 26f * d
+        val bh = 13f * d
+        val body = RectF(x - 3f * d - bw, cy - bh / 2f, x - 3f * d, cy + bh / 2f)
+        ip.style = Paint.Style.FILL
+        ip.color = ColorUtils.setAlphaComponent(ink, 90)
+        cv.drawRoundRect(body, 3f * d, 3f * d, ip)
+        ip.color = ink
+        val fill = RectF(body.left, body.top, body.left + bw * battery.coerceIn(0, 100) / 100f, body.bottom)
+        cv.drawRoundRect(fill, 3f * d, 3f * d, ip)
+        cv.drawRoundRect(RectF(body.right + d, cy - 3f * d, body.right + 3f * d, cy + 3f * d), d, d, ip)
+        tp.textAlign = Paint.Align.CENTER
+        tp.textSize = 9f * d
+        tp.color = Color.parseColor("#202124")
+        cv.drawText(battery.toString(), body.centerX(), cy - (tp.descent() + tp.ascent()) / 2f, tp)
+        x = body.left - 8f * d
+        if (wifi) { glyph(cv, pWifi, x - 16f * d, cy, 16f * d); x -= 22f * d }
+        val barW = 3f * d
+        val gapW = 1.5f * d
+        val sx = x - 4 * barW - 3 * gapW
+        for (i in 0 until 4) {
+            val h = (4f + 3f * i) * d
+            ip.style = Paint.Style.FILL
+            ip.color = if (i < signal) ink else ColorUtils.setAlphaComponent(ink, 90)
+            val l = sx + i * (barW + gapW)
+            cv.drawRoundRect(RectF(l, cy + 6f * d - h, l + barW, cy + 6f * d), d / 2f, d / 2f, ip)
+        }
+        x = sx - 8f * d
+        if (muted) { glyph(cv, pMute, x - 15f * d, cy, 15f * d); x -= 21f * d }
+        if (alarm) glyph(cv, pAlarm, x - 15f * d, cy, 15f * d)
+    }
+}
+
+/** Простое сравнение лиц: поиск лица, вырезка 48×48, сравнение яркости и границ. Это не настоящая биометрия. */
+object FaceMatch {
+    const val N = 48
+
+    fun rotate(src: ByteArray, w: Int, h: Int, deg: Int): Triple<ByteArray, Int, Int> {
+        if (deg == 0) return Triple(src, w, h)
+        val dst = ByteArray(w * h)
+        return when (deg) {
+            90 -> { for (y in 0 until h) for (x in 0 until w) dst[x * h + (h - 1 - y)] = src[y * w + x]; Triple(dst, h, w) }
+            180 -> { for (y in 0 until h) for (x in 0 until w) dst[(h - 1 - y) * w + (w - 1 - x)] = src[y * w + x]; Triple(dst, w, h) }
+            270 -> { for (y in 0 until h) for (x in 0 until w) dst[(w - 1 - x) * h + y] = src[y * w + x]; Triple(dst, h, w) }
+            else -> Triple(src, w, h)
+        }
+    }
+
+    private fun norm(v: FloatArray): FloatArray {
+        var m = 0f
+        for (x in v) m += x
+        m /= v.size
+        var s = 0f
+        for (x in v) s += (x - m) * (x - m)
+        val sd = maxOf(sqrt(s / v.size), 1e-3f)
+        return FloatArray(v.size) { (v[it] - m) / sd }
+    }
+
+    private fun edges(v: FloatArray): FloatArray {
+        val o = FloatArray(v.size)
+        for (y in 0 until N) for (x in 0 until N) {
+            val l = v[y * N + maxOf(x - 1, 0)]
+            val r = v[y * N + minOf(x + 1, N - 1)]
+            val u = v[maxOf(y - 1, 0) * N + x]
+            val d = v[minOf(y + 1, N - 1) * N + x]
+            o[y * N + x] = abs(r - l) + abs(d - u)
+        }
+        return o
+    }
+
+    private fun mirror(v: FloatArray) = FloatArray(v.size) { v[(it / N) * N + (N - 1 - it % N)] }
+    private fun ncc(a: FloatArray, b: FloatArray): Float { var s = 0f; for (i in a.indices) s += a[i] * b[i]; return s / a.size }
+
+    /** Возвращает пару векторов (яркость, границы) для лица на серой картинке или null, если лица нет. */
+    fun vector(gray: ByteArray, w: Int, h: Int): Pair<FloatArray, FloatArray>? {
+        val ew = w - (w % 2)
+        if (ew < 32 || h < 32) return null
+        val bmp = Bitmap.createBitmap(ew, h, Bitmap.Config.RGB_565)
+        val px = IntArray(ew * h)
+        for (y in 0 until h) for (x in 0 until ew) {
+            val g = gray[y * w + x].toInt() and 0xFF
+            px[y * ew + x] = (0xFF shl 24) or (g shl 16) or (g shl 8) or g
+        }
+        bmp.setPixels(px, 0, ew, 0, 0, ew, h)
+        val faces = arrayOfNulls<FaceDetector.Face>(1)
+        val n = FaceDetector(ew, h, 1).findFaces(bmp, faces)
+        bmp.recycle()
+        val f = faces[0]
+        if (n < 1 || f == null || f.confidence() < 0.4f) return null
+        val mid = PointF()
+        f.getMidPoint(mid)
+        val ed = f.eyesDistance()
+        if (ed < 8f) return null
+        val side = ed * 3.0f
+        val cx = mid.x
+        val cy = mid.y + ed * 0.55f
+        val crop = FloatArray(N * N)
+        for (j in 0 until N) for (i in 0 until N) {
+            var acc = 0f
+            for (sj in 0..2) for (si in 0..2) {
+                val sx = (cx - side / 2f + (i + (si + 0.5f) / 3f) * side / N).toInt().coerceIn(0, w - 1)
+                val sy = (cy - side / 2f + (j + (sj + 0.5f) / 3f) * side / N).toInt().coerceIn(0, h - 1)
+                acc += (gray[sy * w + sx].toInt() and 0xFF)
+            }
+            crop[j * N + i] = acc / 9f
+        }
+        return Pair(norm(crop), norm(edges(crop)))
+    }
+
+    /** Похожесть 0..1: сравнение с эталоном и с его зеркальной копией (берём лучшее). */
+    fun score(p: Pair<FloatArray, FloatArray>, r: Pair<FloatArray, FloatArray>): Float {
+        val s1 = 0.5f * ncc(p.first, r.first) + 0.5f * ncc(p.second, r.second)
+        val s2 = 0.5f * ncc(p.first, mirror(r.first)) + 0.5f * ncc(p.second, mirror(r.second))
+        return maxOf(s1, s2)
+    }
+}
+
+/** Фронтальная камера (Camera2): отдаёт серые кадры раз в ~350 мс. Работает только пока идёт сканирование. */
+class FaceCam(private val ctx: Context, private val onFrame: (ByteArray, Int, Int, Int) -> Unit) {
+    private var thread: HandlerThread? = null
+    private var device: CameraDevice? = null
+    private var session: CameraCaptureSession? = null
+    private var reader: ImageReader? = null
+    @Volatile private var closed = false
+
+    @SuppressLint("MissingPermission")
+    fun start(fail: (String) -> Unit) {
+        try {
+            val cm = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val id = cm.cameraIdList.firstOrNull {
+                cm.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
+            }
+            if (id == null) { fail("Нет фронтальной камеры"); return }
+            val ch = cm.getCameraCharacteristics(id)
+            val rot = ch.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 270
+            val sizes = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.getOutputSizes(ImageFormat.YUV_420_888)
+            val size = sizes?.filter { it.width <= 800 }?.maxByOrNull { it.width * it.height } ?: Size(640, 480)
+            val t = HandlerThread("face-cam")
+            t.start()
+            thread = t
+            val h = Handler(t.looper)
+            val r = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 2)
+            reader = r
+            var last = 0L
+            r.setOnImageAvailableListener({ rd ->
+                val img = try { rd.acquireLatestImage() } catch (e: Exception) { null }
+                if (img != null) {
+                    try {
+                        val now = SystemClock.uptimeMillis()
+                        if (!closed && now - last >= 350L) {
+                            last = now
+                            val plane = img.planes[0]
+                            val buf = plane.buffer
+                            val w = img.width
+                            val hh = img.height
+                            val out = ByteArray(w * hh)
+                            for (y in 0 until hh) { buf.position(y * plane.rowStride); buf.get(out, y * w, w) }
+                            onFrame(out, w, hh, rot)
+                        }
+                    } catch (e: Exception) {
+                    } finally {
+                        img.close()
+                    }
+                }
+            }, h)
+            cm.openCamera(id, object : CameraDevice.StateCallback() {
+                override fun onOpened(cam: CameraDevice) {
+                    if (closed) { cam.close(); return }
+                    device = cam
+                    try {
+                        cam.createCaptureSession(listOf(r.surface), object : CameraCaptureSession.StateCallback() {
+                            override fun onConfigured(s: CameraCaptureSession) {
+                                if (closed) { s.close(); return }
+                                session = s
+                                try {
+                                    val req = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                                    req.addTarget(r.surface)
+                                    s.setRepeatingRequest(req.build(), null, h)
+                                } catch (e: Exception) { fail("Ошибка камеры") }
+                            }
+                            override fun onConfigureFailed(s: CameraCaptureSession) { fail("Камера не запустилась") }
+                        }, h)
+                    } catch (e: Exception) { fail("Ошибка камеры") }
+                }
+                override fun onDisconnected(cam: CameraDevice) { cam.close() }
+                override fun onError(cam: CameraDevice, error: Int) { cam.close(); fail("Камера недоступна") }
+            }, h)
+        } catch (e: SecurityException) {
+            fail("Нет доступа к камере")
+        } catch (e: Exception) {
+            fail("Камера недоступна")
+        }
+    }
+
+    fun stop() {
+        closed = true
+        try { session?.close() } catch (e: Exception) {}
+        try { device?.close() } catch (e: Exception) {}
+        try { reader?.close() } catch (e: Exception) {}
+        thread?.quitSafely()
+        session = null; device = null; reader = null; thread = null
+    }
+}
+
 private fun seg(t: Float, a: Float, b: Float) = ((t - a) / (b - a)).coerceIn(0f, 1f)
 private fun smooth(x: Float) = x * x * (3f - 2f * x)
 
@@ -135,13 +405,15 @@ private fun smooth(x: Float) = x * x * (3f - 2f * x)
  */
 class HelloView(c: Context) : View(c) {
     var time = 0f
+    var waitMs = -1f      // >= 0: значок «смотрит» и ждёт проверку камерой
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
     private val box = RectF()
 
     override fun onDraw(cv: Canvas) {
         val t = time
         val appear = smooth(seg(t, 0f, 300f))
-        val breath = if (t < 1400f) 1f + 0.05f * sin(t / 1400f * 2f * PI.toFloat() * 1.5f) else 1f
+        val breath = if (waitMs >= 0f) 1f + 0.05f * sin(waitMs / 700f * 2f * PI.toFloat())
+            else if (t < 1400f) 1f + 0.05f * sin(t / 1400f * 2f * PI.toFloat() * 1.5f) else 1f
         val antic = smooth(seg(t, 1400f, 1550f))      // небольшой «замах» веком
         val turn = smooth(seg(t, 1550f, 2050f))       // поворот века и превращение в смайлик
         val rot = -20f * antic + 200f * turn
@@ -382,6 +654,24 @@ class MainActivity : AppCompatActivity() {
     private var torchOn = false
     private var cancelSignal: CancellationSignal? = null
     private val qViews = mutableListOf<Pair<View, QTile>>()
+    private lateinit var statusBar: StatusBarView
+    private val statusH by lazy {
+        val id = resources.getIdentifier("status_bar_height", "dimen", "android")
+        if (id > 0) resources.getDimensionPixelSize(id) else dp(28)
+    }
+    @Volatile private var faceRefCache: Pair<FloatArray, FloatArray>? = null
+    private var faceCam: FaceCam? = null
+    private val awm by lazy { AppWidgetManager.getInstance(this) }
+    private val widgetHost by lazy { AppWidgetHost(this, 1024) }
+    private val widgetViews = HashMap<Int, AppWidgetHostView>()
+    private var pendingWidgetId = -1
+    private var pendingProvider: AppWidgetProviderInfo? = null
+    private val bindLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r -> onWidgetBound(r.resultCode == RESULT_OK) }
+    private val configLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r -> onWidgetConfigured(r.resultCode == RESULT_OK) }
+    private val pickFace = registerForActivityResult(ActivityResultContracts.GetContent()) { uri -> if (uri != null) saveFace(uri) }
+    private val camPerm = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        Toast.makeText(this, if (ok) "Доступ к камере разрешён" else "Без доступа к камере проверка лица работает как имитация", Toast.LENGTH_LONG).show()
+    }
     private var irisBmp: Bitmap? = null
     private val pickIris = registerForActivityResult(ActivityResultContracts.GetContent()) { uri -> if (uri != null) saveIris(uri) }
     private val screenReceiver = object : BroadcastReceiver() {
@@ -443,7 +733,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(s)
         val crashFile = File(filesDir, "crash.txt")
         if (crashFile.exists()) { showCrash(crashFile.readText()); return }
-        loadPrefs(); loadApps(); loadTiles()
+        loadPrefs(); loadApps(); loadTiles(); restoreWidgets()
         val pad = dp(10)
 
         tilesRv = RecyclerView(this).apply {
@@ -489,6 +779,8 @@ class MainActivity : AppCompatActivity() {
         root.addView(panel, FrameLayout.LayoutParams(MP, MP))
         lock = LockView(this)
         root.addView(lock, FrameLayout.LayoutParams(MP, MP))
+        statusBar = StatusBarView(this)
+        root.addView(statusBar, FrameLayout.LayoutParams(MP, statusH, Gravity.TOP))
         setContentView(root)
         applyTheme()
 
@@ -531,10 +823,25 @@ class MainActivity : AppCompatActivity() {
     }
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        if (ready && hasFocus) hideSystemBarIfOwn()
         if (ready && hasFocus && lock.visibility == View.VISIBLE) lock.playIfNeeded()
     }
 
-    override fun onPause() { super.onPause(); handler.removeCallbacks(ticker) }
+    override fun onStart() {
+        super.onStart()
+        if (ready) try { widgetHost.startListening() } catch (e: Exception) {}
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (ready) try { widgetHost.stopListening() } catch (e: Exception) {}
+    }
+
+    override fun onPause() {
+        super.onPause()
+        handler.removeCallbacks(ticker)
+        if (ready) lock.pauseScan()
+    }
     override fun onDestroy() {
         super.onDestroy()
         if (ready) { unregisterReceiver(pkgReceiver); unregisterReceiver(screenReceiver) }
@@ -562,6 +869,50 @@ class MainActivity : AppCompatActivity() {
         }
         listRv.setBackgroundColor(if (wall) ColorUtils.setAlphaComponent(bg, 0xB8) else Color.TRANSPARENT)
         tilesRv.adapter!!.notifyDataSetChanged(); listRv.adapter!!.notifyDataSetChanged()
+        applyStatusBar()
+    }
+
+    private fun hideSystemBarIfOwn() {
+        if (!prefs.getBoolean("own_sb", true)) return
+        val ctl = WindowCompat.getInsetsController(window, window.decorView)
+        ctl.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        ctl.hide(WindowInsetsCompat.Type.statusBars())
+    }
+
+    /** Своя строка состояния: системная скрывается, содержимое сдвигается вниз на её высоту. */
+    private fun applyStatusBar() {
+        val own = prefs.getBoolean("own_sb", true)
+        val top = if (own) statusH else 0
+        statusBar.visibility = if (own) View.VISIBLE else View.GONE
+        for (v in listOf<View>(pager, settingsView, panel, lock)) {
+            val lp = v.layoutParams as FrameLayout.LayoutParams
+            if (lp.topMargin != top) { lp.topMargin = top; v.layoutParams = lp }
+        }
+        if (own) {
+            hideSystemBarIfOwn()
+            if (Build.VERSION.SDK_INT >= 28) {
+                val a = window.attributes
+                a.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                window.attributes = a
+            }
+        } else {
+            WindowCompat.getInsetsController(window, window.decorView).show(WindowInsetsCompat.Type.statusBars())
+        }
+        updateStatusBar()
+    }
+
+    private fun updateStatusBar() {
+        val sb = statusBar
+        sb.timeText = fmt("HH:mm")
+        val bi = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        if (bi != null) sb.battery = bi.getIntExtra(BatteryManager.EXTRA_LEVEL, 0) * 100 / maxOf(1, bi.getIntExtra(BatteryManager.EXTRA_SCALE, 100))
+        sb.alarm = try { (getSystemService(ALARM_SERVICE) as AlarmManager).nextAlarmClock != null } catch (e: Exception) { false }
+        sb.muted = try { (getSystemService(AUDIO_SERVICE) as AudioManager).ringerMode != AudioManager.RINGER_MODE_NORMAL } catch (e: Exception) { false }
+        sb.wifi = try { Settings.Global.getInt(contentResolver, "wifi_on", 0) != 0 } catch (e: Exception) { false }
+        val air = try { Settings.Global.getInt(contentResolver, Settings.Global.AIRPLANE_MODE_ON, 0) == 1 } catch (e: Exception) { false }
+        sb.signal = if (air) 0 else try { (getSystemService(TELEPHONY_SERVICE) as TelephonyManager).signalStrength?.level ?: 4 } catch (e: Exception) { 4 }
+        sb.ink = if (wall || dark) Color.WHITE else Color.BLACK
+        sb.invalidate()
     }
 
     private fun applyGrid() {
@@ -710,6 +1061,27 @@ class MainActivity : AppCompatActivity() {
             chip("Убрать", false) { File(filesDir, "iris.jpg").delete(); irisBmp = null; buildSettings() }
         ).apply { orientation = LinearLayout.VERTICAL }, LinearLayout.LayoutParams(WC, WC).apply { leftMargin = dp(12) })
         col.addView(irisRow)
+        col.addView(text("Фото лица для проверки камерой (режим «Радужка»)", 14f).apply { setPadding(0, dp(16), 0, dp(8)) })
+        val faceRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val faceBox = FrameLayout(this).apply { setBackgroundColor(ColorUtils.setAlphaComponent(fg, 0x22)) }
+        if (hasFace()) faceBox.addView(ImageView(this).apply {
+            setImageBitmap(BitmapFactory.decodeFile(faceFile().path)); scaleType = ImageView.ScaleType.CENTER_CROP
+        }, FrameLayout.LayoutParams(MP, MP))
+        else faceBox.addView(TextView(this).apply { text = "нет фото"; textSize = 12f; setTextColor(fg); gravity = Gravity.CENTER }, FrameLayout.LayoutParams(MP, MP))
+        faceRow.addView(faceBox, LinearLayout.LayoutParams(dp(96), dp(96)))
+        faceRow.addView(chips(
+            chip("Выбрать фото лица", false) { pickFace.launch("image/*") },
+            chip("Убрать", false) { faceFile().delete(); faceRefCache = null; buildSettings() }
+        ).apply { orientation = LinearLayout.VERTICAL }, LinearLayout.LayoutParams(WC, WC).apply { leftMargin = dp(12) })
+        col.addView(faceRow)
+        val thr = prefs.getString("face_thr", "mid")
+        col.addView(text("Строгость совпадения", 14f).apply { setPadding(0, dp(12), 0, dp(8)) })
+        col.addView(chips(
+            chip("Мягко", thr == "soft") { prefs.edit().putString("face_thr", "soft").apply(); buildSettings() },
+            chip("Обычно", thr == "mid") { prefs.edit().putString("face_thr", "mid").apply(); buildSettings() },
+            chip("Строго", thr == "hard") { prefs.edit().putString("face_thr", "hard").apply(); buildSettings() }
+        ))
+        col.addView(text("Камера включается только на экране блокировки в режиме «Радужка» и выключается сразу после совпадения или разблокировки. Сравнение простое и не заменяет настоящую защиту. Без фото лица работает имитация.", 12f, Color.parseColor("#8D8D8D")).apply { setPadding(0, dp(6), 0, 0) })
         col.addView(inputRow("Имя пользователя", "user", "Пользователь"))
         col.addView(inputRow("Название устройства", "device", Build.MODEL))
         col.addView(chips(
@@ -718,6 +1090,10 @@ class MainActivity : AppCompatActivity() {
         ).apply { setPadding(0, dp(16), 0, 0) })
         col.addView(chips(chip("Показать экран блокировки", false) { showLock() }).apply { setPadding(0, dp(16), 0, 0) })
 
+        col.addView(head("Строка состояния"))
+        col.addView(sw("Своя строка состояния (системная скрывается)", prefs.getBoolean("own_sb", true)) { prefs.edit().putBoolean("own_sb", it).apply(); applyStatusBar() })
+        col.addView(head("Виджеты"))
+        col.addView(chips(chip("Добавить виджет Android", false) { hideSettings(); showWidgetPicker() }))
         col.addView(head("Центр действий"))
         col.addView(sw("Шторка быстрых действий: свайп вниз у верхнего края", prefs.getBoolean("qs_on", true)) { prefs.edit().putBoolean("qs_on", it).apply() })
 
@@ -777,22 +1153,22 @@ class MainActivity : AppCompatActivity() {
         fun gs(k: String, d: Int = 0) = try { Settings.Global.getInt(contentResolver, k, d) } catch (e: Exception) { d }
         fun ss(k: String, d: Int = 0) = try { Settings.System.getInt(contentResolver, k, d) } catch (e: Exception) { d }
         return listOf(
-            QTile("Подключиться", ICON_CAST, { false }, sysIntent(Settings.ACTION_CAST_SETTINGS)),
+            QTile("Трансляция", ICON_CAST, { false }, sysIntent(Settings.ACTION_CAST_SETTINGS)),
             QTile("Экономия заряда", ICON_BATT, { (getSystemService(POWER_SERVICE) as PowerManager).isPowerSaveMode }, sysIntent(Settings.ACTION_BATTERY_SAVER_SETTINGS)),
             QTile("Фонарик", ICON_TORCH, { torchOn }, { toggleTorch() }),
             QTile("Заметка", ICON_NOTE, { false }, { startSafe(Intent("android.intent.action.CREATE_NOTE")) }),
-            QTile("Виртуальная сеть (VPN)", ICON_VPN, { false }, sysIntent(Settings.ACTION_VPN_SETTINGS)),
-            QTile("Расположение", ICON_PIN, { (getSystemService(LOCATION_SERVICE) as LocationManager).isLocationEnabled }, sysIntent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)),
-            QTile("Режим «В самолёте»", ICON_PLANE, { gs(Settings.Global.AIRPLANE_MODE_ON) == 1 }, sysIntent(Settings.ACTION_AIRPLANE_MODE_SETTINGS)),
+            QTile("VPN", ICON_VPN, { false }, sysIntent(Settings.ACTION_VPN_SETTINGS)),
+            QTile("Геолокация", ICON_PIN, { (getSystemService(LOCATION_SERVICE) as LocationManager).isLocationEnabled }, sysIntent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)),
+            QTile("Авиарежим", ICON_PLANE, { gs(Settings.Global.AIRPLANE_MODE_ON) == 1 }, sysIntent(Settings.ACTION_AIRPLANE_MODE_SETTINGS)),
             QTile("Камера", ICON_CAM, { false }, { startSafe(Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)) }),
             QTile("Передача данных", ICON_DATA, { false }, sysIntent(Settings.ACTION_WIRELESS_SETTINGS)),
-            QTile("Мобильный хот-спот", ICON_HOT, { false }, sysIntent(Settings.ACTION_WIRELESS_SETTINGS)),
-            QTile("Выключено", ICON_MOON, { (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL }, sysIntent(Settings.ACTION_ZEN_MODE_PRIORITY_SETTINGS)),
-            QTile("Автоматическая яркость", ICON_SUN, { ss(Settings.System.SCREEN_BRIGHTNESS_MODE) == 1 }, sysIntent(Settings.ACTION_DISPLAY_SETTINGS)),
+            QTile("Хот-спот", ICON_HOT, { false }, sysIntent(Settings.ACTION_WIRELESS_SETTINGS)),
+            QTile("Не беспокоить", ICON_MOON, { (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL }, sysIntent(Settings.ACTION_ZEN_MODE_PRIORITY_SETTINGS)),
+            QTile("Автояркость", ICON_SUN, { ss(Settings.System.SCREEN_BRIGHTNESS_MODE) == 1 }, sysIntent(Settings.ACTION_DISPLAY_SETTINGS)),
             QTile("Wi-Fi", ICON_WIFI, { gs("wifi_on") != 0 }, sysIntent(Settings.ACTION_WIFI_SETTINGS)),
             QTile("Bluetooth", ICON_BT, { gs("bluetooth_on") != 0 }, sysIntent(Settings.ACTION_BLUETOOTH_SETTINGS)),
-            QTile("Блокировка вращения", ICON_ROT, { ss(Settings.System.ACCELEROMETER_ROTATION, 1) == 0 }, sysIntent(Settings.ACTION_DISPLAY_SETTINGS)),
-            QTile("Все параметры", ICON_SET, { false }, sysIntent(Settings.ACTION_SETTINGS))
+            QTile("Поворот", ICON_ROT, { ss(Settings.System.ACCELEROMETER_ROTATION, 1) == 0 }, sysIntent(Settings.ACTION_DISPLAY_SETTINGS)),
+            QTile("Параметры", ICON_SET, { false }, sysIntent(Settings.ACTION_SETTINGS))
         )
     }
 
@@ -831,11 +1207,11 @@ class MainActivity : AppCompatActivity() {
             val t = FrameLayout(this)
             t.addView(GlyphView(this, q.icon), FrameLayout.LayoutParams(dp(26), dp(26), Gravity.TOP or Gravity.START).apply { setMargins(dp(10), dp(10), 0, 0) })
             t.addView(TextView(this).apply {
-                text = q.label; textSize = 12f; setTextColor(Color.WHITE); maxLines = 3
+                text = q.label; textSize = 12f; setTextColor(Color.WHITE); maxLines = 2
                 setPadding(dp(10), 0, dp(6), dp(8))
             }, FrameLayout.LayoutParams(MP, WC, Gravity.BOTTOM))
             t.setOnClickListener { q.tap(); refreshPanel() }
-            grid.addView(t, GridLayout.LayoutParams().apply { width = w; height = (w * 0.78f).toInt(); setMargins(dp(2), dp(2), dp(2), dp(2)) })
+            grid.addView(t, GridLayout.LayoutParams().apply { width = w; height = (w * 0.92f).toInt(); setMargins(dp(2), dp(2), dp(2), dp(2)) })
             qViews.add(Pair(t, q))
         }
         col.addView(grid, LinearLayout.LayoutParams(WC, WC).apply { topMargin = dp(18) })
@@ -920,6 +1296,173 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
+    // ---------- виджеты Android ----------
+    private fun isWidget(t: Tile) = t.id.startsWith("@widget:")
+    private fun widgetId(t: Tile) = t.id.removePrefix("@widget:").toIntOrNull() ?: -1
+
+    private fun restoreWidgets() {
+        val iter = tiles.iterator()
+        while (iter.hasNext()) {
+            val t = iter.next()
+            if (!isWidget(t)) continue
+            val id = widgetId(t)
+            val info = try { awm.getAppWidgetInfo(id) } catch (e: Exception) { null }
+            if (info == null) { iter.remove(); continue }
+            try { widgetViews[id] = widgetHost.createView(this, id, info) } catch (e: Exception) { iter.remove() }
+        }
+    }
+
+    private fun showWidgetPicker() {
+        val pm = packageManager
+        val list = try { awm.installedProviders.sortedBy { it.loadLabel(pm).lowercase() } } catch (e: Exception) { emptyList() }
+        if (list.isEmpty()) { Toast.makeText(this, "Виджеты не найдены", Toast.LENGTH_SHORT).show(); return }
+        val names = list.map { p ->
+            val app = try { pm.getApplicationLabel(pm.getApplicationInfo(p.provider.packageName, 0)).toString() } catch (e: Exception) { p.provider.packageName }
+            "${p.loadLabel(pm)} · $app"
+        }
+        val items = Array<CharSequence>(names.size) { names[it] }
+        androidx.appcompat.app.AlertDialog.Builder(this).setTitle("Выберите виджет")
+            .setItems(items) { _, i -> beginWidget(list[i]) }.show()
+    }
+
+    private fun beginWidget(info: AppWidgetProviderInfo) {
+        val id = widgetHost.allocateAppWidgetId()
+        pendingWidgetId = id
+        pendingProvider = info
+        if (awm.bindAppWidgetIdIfAllowed(id, info.provider)) onWidgetBound(true)
+        else bindLauncher.launch(
+            Intent(AppWidgetManager.ACTION_APPWIDGET_BIND)
+                .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
+                .putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER, info.provider)
+        )
+    }
+
+    private fun onWidgetBound(ok: Boolean) {
+        val id = pendingWidgetId
+        val info = pendingProvider
+        if (!ok || info == null || id < 0) {
+            if (id >= 0) widgetHost.deleteAppWidgetId(id)
+            pendingWidgetId = -1
+            return
+        }
+        if (info.configure != null) {
+            try {
+                configLauncher.launch(
+                    Intent(AppWidgetManager.ACTION_APPWIDGET_CONFIGURE).setComponent(info.configure)
+                        .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
+                )
+                return
+            } catch (e: Exception) {}
+        }
+        addWidgetTile(id, info)
+    }
+
+    private fun onWidgetConfigured(ok: Boolean) {
+        val id = pendingWidgetId
+        val info = pendingProvider
+        if (id < 0 || info == null) return
+        if (ok) addWidgetTile(id, info) else { widgetHost.deleteAppWidgetId(id); pendingWidgetId = -1 }
+    }
+
+    private fun addWidgetTile(id: Int, info: AppWidgetProviderInfo) {
+        try {
+            widgetViews[id] = widgetHost.createView(this, id, info)
+            tiles += Tile("@widget:$id", if (info.minWidth >= 250) 4 else 2)
+            tilesRv.adapter!!.notifyItemInserted(tiles.size - 1)
+            saveTiles()
+            pager.currentItem = 0
+            tilesRv.scrollToPosition(tiles.size - 1)
+        } catch (e: Exception) {
+            Toast.makeText(this, "Не удалось добавить виджет", Toast.LENGTH_SHORT).show()
+        }
+        pendingWidgetId = -1
+    }
+
+    // ---------- проверка лица камерой ----------
+    private fun faceFile() = File(filesDir, "face.jpg")
+    private fun hasFace() = faceFile().exists()
+    private fun canUseCamera() = checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+    /** Проверка камерой включается только в режиме «Радужка», если выбрано фото лица и есть доступ к камере. */
+    private fun faceVerify(): Boolean {
+        if (prefs.getString("lock_mode", "iris") != "iris" || !hasFace()) return false
+        if (!canUseCamera()) {
+            Toast.makeText(this, "Нет доступа к камере: проверка лица работает как имитация", Toast.LENGTH_LONG).show()
+            return false
+        }
+        return true
+    }
+
+    private fun faceRef(): Pair<FloatArray, FloatArray>? {
+        faceRefCache?.let { return it }
+        val f = faceFile()
+        if (!f.exists()) return null
+        val bmp = BitmapFactory.decodeFile(f.path) ?: return null
+        val w = bmp.width
+        val h = bmp.height
+        val px = IntArray(w * h)
+        bmp.getPixels(px, 0, w, 0, 0, w, h)
+        val gray = ByteArray(px.size) {
+            val c = px[it]
+            ((((c shr 16) and 255) * 3 + ((c shr 8) and 255) * 6 + (c and 255)) / 10).toByte()
+        }
+        for (deg in intArrayOf(0, 90, 270, 180)) {
+            val (g, rw, rh) = FaceMatch.rotate(gray, w, h, deg)
+            val v = FaceMatch.vector(g, rw, rh)
+            if (v != null) { faceRefCache = v; return v }
+        }
+        return null
+    }
+
+    private fun saveFace(uri: Uri) {
+        try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            var sample = 1
+            while (bounds.outWidth / sample > 900) sample *= 2
+            val bmp = contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
+            } ?: return
+            faceFile().outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+            faceRefCache = null
+            Thread {
+                val ok = faceRef() != null
+                runOnUiThread {
+                    if (!ok) {
+                        faceFile().delete()
+                        Toast.makeText(this, "Лицо на фото не найдено, выберите другое фото", Toast.LENGTH_LONG).show()
+                    } else {
+                        Toast.makeText(this, "Фото лица сохранено", Toast.LENGTH_SHORT).show()
+                        if (!canUseCamera()) camPerm.launch(Manifest.permission.CAMERA)
+                    }
+                    buildSettings()
+                }
+            }.start()
+        } catch (e: Exception) {
+            Toast.makeText(this, "Не удалось загрузить фото", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun startFaceCam(onScore: (Float, Boolean) -> Unit, fail: (String) -> Unit) {
+        stopFaceCam()
+        val cam = FaceCam(this) frame@{ gray, w, h, rot ->
+            val ref = faceRef()
+            if (ref == null) { runOnUiThread { fail("Лицо на фото не найдено") }; return@frame }
+            val (g, rw, rh) = FaceMatch.rotate(gray, w, h, rot)
+            val v = FaceMatch.vector(g, rw, rh)
+            if (v == null) runOnUiThread { onScore(0f, false) }
+            else { val sc = FaceMatch.score(v, ref); runOnUiThread { onScore(sc, true) } }
+        }
+        faceCam = cam
+        cam.start { msg -> runOnUiThread { fail(msg) } }
+    }
+
+    private fun stopFaceCam() {
+        faceCam?.stop()
+        faceCam = null
+    }
+
+    // ---------- экран блокировки ----------
     // ---------- экран блокировки ----------
     /** play = true: сразу запустить анимацию (кнопка в настройках); false: ждём, когда экран реально включат. */
     private fun showLock(play: Boolean = true) {
@@ -1095,12 +1638,13 @@ class MainActivity : AppCompatActivity() {
             n++
             if (lock.visibility == View.VISIBLE && lock.state == 0) lock.refresh()
             if (panelOpen) refreshPanel()
+            updateStatusBar()
             holders().forEach { vh ->
                 val p = vh.bindingAdapterPosition
                 if (p >= 0) setTexts(vh, tiles[p])
             }
             if (n % 4 == 0 && !editing) {
-                holders().filter { val p = it.bindingAdapterPosition; p >= 0 && tiles[p].size > 1 }
+                holders().filter { val p = it.bindingAdapterPosition; p >= 0 && tiles[p].size > 1 && !isWidget(tiles[p]) }
                     .randomOrNull()?.let { flip(it) }
             }
             handler.postDelayed(this, 1000)
@@ -1149,7 +1693,11 @@ class MainActivity : AppCompatActivity() {
                 val p = vh.bindingAdapterPosition
                 if (p >= 0) {
                     when (it.itemId) {
-                        11 -> { tiles.removeAt(p); tilesRv.adapter!!.notifyItemRemoved(p) }
+                        11 -> {
+                            val rm = tiles.removeAt(p)
+                            if (isWidget(rm)) { widgetHost.deleteAppWidgetId(widgetId(rm)); widgetViews.remove(widgetId(rm)) }
+                            tilesRv.adapter!!.notifyItemRemoved(p)
+                        }
                         20 -> { tiles[p].bare = !tiles[p].bare; tilesRv.adapter!!.notifyItemChanged(p) }
                         else -> { tiles[p].size = it.itemId; tilesRv.adapter!!.notifyItemChanged(p) }
                     }
@@ -1203,7 +1751,11 @@ class MainActivity : AppCompatActivity() {
 
         override fun onBindViewHolder(vh: TileVH, p: Int) {
             val t = tiles[p]
-            vh.root.setBackgroundColor(if (t.bare) Color.TRANSPARENT else tileColor)
+            for (i in vh.root.childCount - 1 downTo 0) {
+                val ch = vh.root.getChildAt(i)
+                if (ch is AppWidgetHostView || ch.tag == "shield") vh.root.removeViewAt(i)
+            }
+            vh.root.setBackgroundColor(if (t.bare || isWidget(t)) Color.TRANSPARENT else tileColor)
             vh.root.alpha = 1f; vh.root.rotationX = 0f; vh.root.rotationY = 0f
             vh.root.scaleX = if (editing) 0.94f else 1f
             vh.root.scaleY = vh.root.scaleX
@@ -1219,6 +1771,26 @@ class MainActivity : AppCompatActivity() {
                 try { vh.icon.setImageDrawable(packageManager.getApplicationIcon(t.id)) } catch (e: Exception) {}
             }
             setTexts(vh, t); applyFace(vh)
+            if (isWidget(t)) {
+                vh.icon.visibility = View.GONE; vh.label.visibility = View.GONE; vh.big.visibility = View.GONE; vh.back.visibility = View.GONE
+                val hv = widgetViews[widgetId(t)]
+                if (hv != null) {
+                    (hv.parent as? ViewGroup)?.removeView(hv)
+                    vh.root.addView(hv, 0, FrameLayout.LayoutParams(MP, MP))
+                    val ws = when (t.size) { 1 -> 1; 2 -> 2; else -> 4 }
+                    val hs = when (t.size) { 1 -> 1; 5 -> 4; else -> 2 }
+                    val dn = resources.displayMetrics.density
+                    val wd = ((ws * unit + (ws - 1) * gap) / dn).toInt()
+                    val hd = ((hs * unit + (hs - 1) * gap) / dn).toInt()
+                    hv.updateAppWidgetSize(null, wd, hd, wd, hd)
+                }
+                if (editing) {
+                    val shield = View(this@MainActivity)
+                    shield.tag = "shield"
+                    shield.setOnClickListener { tileMenu(it, vh) }
+                    vh.root.addView(shield, FrameLayout.LayoutParams(MP, MP))
+                }
+            }
             // «вдавливание» плитки при касании
             vh.root.setOnTouchListener { v, e ->
                 if (!editing && animOn()) when (e.actionMasked) {
@@ -1233,7 +1805,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 false
             }
-            vh.root.setOnClickListener { if (editing) tileMenu(it, vh) else launch(t.id, it, tilesRv) }
+            vh.root.setOnClickListener { if (editing) tileMenu(it, vh) else if (!isWidget(t)) launch(t.id, it, tilesRv) }
             vh.root.setOnLongClickListener { if (editing) false else { setEditing(true); true } }
         }
     }
@@ -1339,6 +1911,16 @@ class MainActivity : AppCompatActivity() {
         private val helloText = TextView(c).apply { textSize = 22f; typeface = thin; setTextColor(Color.WHITE); gravity = Gravity.CENTER }
         private var played = false
         private var prompting = false
+        private var verifying = false
+        private var matched = false
+        private var finished = false
+        private var failed = false
+        private var streak = 0
+        private var logical = 0f
+        private var waitedMs = 0f
+        private var lastNs = 0L
+        private var scanStart = 0L
+        private val scoreLabel = TextView(c).apply { textSize = 12f; setTextColor(Color.argb(190, 255, 255, 255)); gravity = Gravity.CENTER }
         private val status = TextView(c).apply { textSize = 18f; typeface = thin; setTextColor(Color.WHITE); gravity = Gravity.CENTER }
         private val dots = LinearLayout(c).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
         private val keypad = GridLayout(c).apply { columnCount = 3 }
@@ -1356,9 +1938,86 @@ class MainActivity : AppCompatActivity() {
                 }
                 start()
             }
-            this@MainActivity.handler.postDelayed(doUnlock, 1000)
+            this@MainActivity.handler.postDelayed(doUnlock, 450)
         }
         private val doUnlock = Runnable { unlock() }
+
+        private fun threshold() = when (prefs.getString("face_thr", "mid")) { "soft" -> 0.35f; "hard" -> 0.55f; else -> 0.45f }
+
+        private fun startCamera() {
+            startFaceCam({ sc, ok -> onFaceScore(sc, ok) }, { msg ->
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                verifying = false          // камера недоступна: проверка превращается в имитацию
+            })
+        }
+
+        fun onFaceScore(score: Float, found: Boolean) {
+            if (!verifying || matched || failed) return
+            val txt = if (found) "Совпадение ${(score * 100).toInt().coerceIn(0, 99)}%" else "Лицо не найдено"
+            if (state == 0) scoreLabel.text = txt else status.text = txt
+            if (found && score >= threshold()) streak++ else if (found) streak = 0
+            if (streak >= 2) { matched = true; scoreLabel.text = ""; stopFaceCam() }
+        }
+
+        private fun failScan() {
+            failed = true
+            stopFaceCam()
+            hello.waitMs = -1f
+            scoreLabel.text = ""
+            helloText.text = "Не удалось распознать. Проведите вверх, чтобы повторить"
+            helloText.alpha = 1f
+            hello.invalidate()
+        }
+
+        private fun onScanFinished() {
+            if (prefs.getString("lock_after", "swipe") == "auto") unlock()
+        }
+
+        /** Часы анимации: ждёт совпадения лица на «смотрящем» кадре, затем доигрывает до конца без пауз. */
+        private val frame = object : Choreographer.FrameCallback {
+            override fun doFrame(frameTimeNanos: Long) {
+                if (visibility != View.VISIBLE || state != 0) return
+                val dt = if (lastNs == 0L) 16f else ((frameTimeNanos - lastNs) / 1_000_000f).coerceIn(0f, 80f)
+                lastNs = frameTimeNanos
+                if (verifying && !matched && logical >= 1400f) {
+                    waitedMs += dt
+                    hello.waitMs = waitedMs
+                    if (waitedMs > 15000f) { failScan(); return }
+                } else {
+                    hello.waitMs = -1f
+                    logical = minOf(logical + dt, if (verifying && !matched) 1400f else ANIM_END)
+                }
+                hello.time = logical
+                hello.invalidate()
+                helloText.alpha = smooth(seg(logical, 1500f, 1900f))
+                if (logical >= ANIM_END && !finished) { finished = true; onScanFinished(); return }
+                Choreographer.getInstance().postFrameCallback(this)
+            }
+        }
+
+        /** Сканирование в стиле «С фото»: ждём совпадения лица (или имитация), затем сразу открываем. */
+        private val poll = object : Runnable {
+            override fun run() {
+                if (state != 1) return
+                if (!verifying || matched) { scanDone.run(); return }
+                if (SystemClock.uptimeMillis() - scanStart > 15000L) {
+                    stopFaceCam()
+                    status.text = "Не удалось распознать"
+                    this@MainActivity.handler.postDelayed({ goBack() }, 1200)
+                    return
+                }
+                this@MainActivity.handler.postDelayed(this, 120)
+            }
+        }
+
+        fun pauseScan() {
+            if (visibility != View.VISIBLE) return
+            Choreographer.getInstance().removeFrameCallback(frame)
+            this@MainActivity.handler.removeCallbacks(poll)
+            stopFaceCam()
+            if (state == 1) reset()
+            played = false
+        }
 
         private fun pinMode() = prefs.getString("lock_mode", "iris") == "pin" && prefs.contains("pin_hash")
 
@@ -1376,10 +2035,16 @@ class MainActivity : AppCompatActivity() {
             val l = lumiaOn()
             hello.visibility = if (l) View.VISIBLE else View.GONE
             helloText.visibility = if (l) View.VISIBLE else View.GONE
+            scoreLabel.visibility = if (l) View.VISIBLE else View.GONE
             helloText.alpha = 0f; hello.time = 0f; hello.invalidate()
             timeTv.setPadding(0, if (l) dp(8) else dp(40), 0, 0)
             played = false
             prompting = false
+            Choreographer.getInstance().removeFrameCallback(frame)
+            this@MainActivity.handler.removeCallbacks(poll)
+            stopFaceCam()
+            verifying = false; matched = false; finished = false; failed = false; streak = 0
+            hello.waitMs = -1f; scoreLabel.text = ""
             cancelSignal?.cancel()
             hint.text = if (androidOn()) "↑\nПроведите вверх, чтобы подтвердить личность" else "↑\nПроведите вверх"
             rotationY = 0f; alpha = 1f
@@ -1417,20 +2082,15 @@ class MainActivity : AppCompatActivity() {
             }
             if (!lumiaOn()) return
             played = true
-            anim?.cancel()
             helloText.text = "Здравствуйте, ${prefs.getString("user", "Пользователь")}"
             helloText.alpha = 0f
-            hello.time = 0f
-            anim = ValueAnimator.ofFloat(0f, 3300f).apply {
-                duration = 3300; interpolator = LinearInterpolator()
-                addUpdateListener {
-                    val t = it.animatedValue as Float
-                    hello.time = t; hello.invalidate()
-                    helloText.alpha = smooth(seg(t, 1500f, 1900f))
-                }
-                start()
-            }
-            if (prefs.getString("lock_after", "swipe") == "auto") this@MainActivity.handler.postDelayed(doUnlock, 3800)
+            scoreLabel.text = ""
+            hello.time = 0f; hello.waitMs = -1f
+            logical = 0f; waitedMs = 0f; lastNs = 0L
+            matched = false; finished = false; failed = false; streak = 0
+            verifying = faceVerify()
+            if (verifying) startCamera()
+            Choreographer.getInstance().postFrameCallback(frame)
         }
 
         private fun enter() {
@@ -1459,7 +2119,13 @@ class MainActivity : AppCompatActivity() {
                 addUpdateListener { iris.phase = it.animatedValue as Float; iris.invalidate() }
                 start()
             }
-            this@MainActivity.handler.postDelayed(scanDone, 2300)
+            matched = false; failed = false; streak = 0
+            verifying = faceVerify()
+            scanStart = SystemClock.uptimeMillis()
+            if (verifying) {
+                startCamera()
+                this@MainActivity.handler.postDelayed(poll, 120)
+            } else this@MainActivity.handler.postDelayed(scanDone, 2300)
         }
 
         private fun updateDots() {
@@ -1497,6 +2163,9 @@ class MainActivity : AppCompatActivity() {
         /** Разблокировка: экран «поворачивается» как турникет, плитки въезжают. */
         fun unlock() {
             anim?.cancel()
+            Choreographer.getInstance().removeFrameCallback(frame)
+            this@MainActivity.handler.removeCallbacks(poll)
+            stopFaceCam()
             this@MainActivity.handler.removeCallbacks(scanDone); this@MainActivity.handler.removeCallbacks(doUnlock)
             needLock = false
             pager.visibility = View.VISIBLE
@@ -1524,7 +2193,10 @@ class MainActivity : AppCompatActivity() {
                     val swiped = dy < -dp(110)
                     val tapped = abs(dy) < dp(8)
                     if (androidOn()) { snapBack(); if (swiped || tapped) requestBiometric() }
-                    else if (lumiaOn()) { if (swiped && hello.time >= 3300f) unlock() else snapBack() }
+                    else if (lumiaOn()) {
+                        if (failed && (swiped || tapped)) { reset(); playIfNeeded() }
+                        else if (swiped && finished) unlock() else snapBack()
+                    }
                     else if (swiped || tapped) enter()
                     else {
                         col.animate().translationY(0f).alpha(1f).setDuration(180).start()
@@ -1542,6 +2214,7 @@ class MainActivity : AppCompatActivity() {
         init {
             col.addView(hello, LinearLayout.LayoutParams(dp(150), dp(150)).apply { gravity = Gravity.CENTER_HORIZONTAL })
             col.addView(helloText, LinearLayout.LayoutParams(MP, WC).apply { topMargin = -dp(14) })
+            col.addView(scoreLabel, LinearLayout.LayoutParams(MP, WC))
             col.addView(timeTv); col.addView(dateTv)
             addView(col, FrameLayout.LayoutParams(MP, WC))
             addView(hint, FrameLayout.LayoutParams(MP, WC, Gravity.BOTTOM).apply { bottomMargin = dp(36) })
