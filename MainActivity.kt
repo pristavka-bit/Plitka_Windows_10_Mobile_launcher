@@ -1,4 +1,4 @@
-// Плитка: версия 7.0 (строка состояния, проверка лица камерой, виджеты)
+// Плитка: версия 7.1 (живая камера в кружке, запрос доступа к камере)
 package com.example.plitka
 
 import android.animation.ValueAnimator
@@ -31,6 +31,7 @@ import android.graphics.PointF
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraDevice
 import android.media.AudioManager
+import android.media.Image
 import android.media.FaceDetector
 import android.media.ImageReader
 import android.os.HandlerThread
@@ -309,7 +310,11 @@ object FaceMatch {
 }
 
 /** Фронтальная камера (Camera2): отдаёт серые кадры раз в ~350 мс. Работает только пока идёт сканирование. */
-class FaceCam(private val ctx: Context, private val onFrame: (ByteArray, Int, Int, Int) -> Unit) {
+class FaceCam(
+    private val ctx: Context,
+    private val onPreview: ((Bitmap) -> Unit)?,
+    private val onFrame: (ByteArray, Int, Int, Int) -> Unit
+) {
     private var thread: HandlerThread? = null
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
@@ -335,11 +340,16 @@ class FaceCam(private val ctx: Context, private val onFrame: (ByteArray, Int, In
             val r = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 2)
             reader = r
             var last = 0L
+            var lastPrev = 0L
             r.setOnImageAvailableListener({ rd ->
                 val img = try { rd.acquireLatestImage() } catch (e: Exception) { null }
                 if (img != null) {
                     try {
                         val now = SystemClock.uptimeMillis()
+                        if (!closed && onPreview != null && now - lastPrev >= 66L) {
+                            lastPrev = now
+                            onPreview.invoke(previewOf(img, rot))
+                        }
                         if (!closed && now - last >= 350L) {
                             last = now
                             val plane = img.planes[0]
@@ -383,6 +393,47 @@ class FaceCam(private val ctx: Context, private val onFrame: (ByteArray, Int, In
         } catch (e: Exception) {
             fail("Камера недоступна")
         }
+    }
+
+    /** Маленький цветной кадр для кружка: повернут «вверх головой» и отзеркален, как в селфи. */
+    private fun previewOf(img: Image, rot: Int): Bitmap {
+        val w = img.width
+        val h = img.height
+        val upW = if (rot == 90 || rot == 270) h else w
+        val upH = if (rot == 90 || rot == 270) w else h
+        val pw = 144
+        val ph = maxOf(1, pw * upH / upW)
+        val yp = img.planes[0]
+        val up = img.planes[1]
+        val vp = img.planes[2]
+        val yb = yp.buffer
+        val ub = up.buffer
+        val vb = vp.buffer
+        val px = IntArray(pw * ph)
+        for (py in 0 until ph) {
+            val uy = py * upH / ph
+            for (pxi in 0 until pw) {
+                val ux = upW - 1 - pxi * upW / pw
+                val sx: Int
+                val sy: Int
+                when (rot) {
+                    90 -> { sx = uy; sy = h - 1 - ux }
+                    180 -> { sx = w - 1 - ux; sy = h - 1 - uy }
+                    270 -> { sx = w - 1 - uy; sy = ux }
+                    else -> { sx = ux; sy = uy }
+                }
+                val yv = yb.get(sy * yp.rowStride + sx).toInt() and 0xFF
+                val ui = (sy shr 1) * up.rowStride + (sx shr 1) * up.pixelStride
+                val vi = (sy shr 1) * vp.rowStride + (sx shr 1) * vp.pixelStride
+                val u = (ub.get(ui).toInt() and 0xFF) - 128
+                val v = (vb.get(vi).toInt() and 0xFF) - 128
+                val r = (yv + ((1436 * v) shr 10)).coerceIn(0, 255)
+                val g = (yv - ((352 * u + 731 * v) shr 10)).coerceIn(0, 255)
+                val b = (yv + ((1815 * u) shr 10)).coerceIn(0, 255)
+                px[py * pw + pxi] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+        return Bitmap.createBitmap(px, pw, ph, Bitmap.Config.ARGB_8888)
     }
 
     fun stop() {
@@ -671,6 +722,7 @@ class MainActivity : AppCompatActivity() {
     private val pickFace = registerForActivityResult(ActivityResultContracts.GetContent()) { uri -> if (uri != null) saveFace(uri) }
     private val camPerm = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
         Toast.makeText(this, if (ok) "Доступ к камере разрешён" else "Без доступа к камере проверка лица работает как имитация", Toast.LENGTH_LONG).show()
+        buildSettings()
     }
     private var irisBmp: Bitmap? = null
     private val pickIris = registerForActivityResult(ActivityResultContracts.GetContent()) { uri -> if (uri != null) saveIris(uri) }
@@ -1042,7 +1094,11 @@ class MainActivity : AppCompatActivity() {
         col.addView(text("Анимация входа", 14f).apply { setPadding(0, dp(16), 0, dp(8)) })
         col.addView(chips(
             chip("Как на Lumia", style != "photo") { prefs.edit().putString("iris_style", "lumia").apply(); buildSettings() },
-            chip("С фото радужки", style == "photo") { prefs.edit().putString("iris_style", "photo").apply(); buildSettings() }
+            chip("С фото радужки", style == "photo") {
+                prefs.edit().putString("iris_style", "photo").apply()
+                if (!canUseCamera()) camPerm.launch(Manifest.permission.CAMERA)
+                buildSettings()
+            }
         ))
         val after = prefs.getString("lock_after", "swipe")
         col.addView(text("После сканирования (стиль «Как на Lumia»)", 14f).apply { setPadding(0, dp(16), 0, dp(8)) })
@@ -1071,7 +1127,11 @@ class MainActivity : AppCompatActivity() {
         faceRow.addView(faceBox, LinearLayout.LayoutParams(dp(96), dp(96)))
         faceRow.addView(chips(
             chip("Выбрать фото лица", false) { pickFace.launch("image/*") },
-            chip("Убрать", false) { faceFile().delete(); faceRefCache = null; buildSettings() }
+            chip("Убрать", false) { faceFile().delete(); faceRefCache = null; buildSettings() },
+            chip(if (canUseCamera()) "Камера: разрешена" else "Разрешить камеру", false) {
+                if (!canUseCamera()) camPerm.launch(Manifest.permission.CAMERA)
+                else Toast.makeText(this, "Доступ к камере уже есть", Toast.LENGTH_SHORT).show()
+            }
         ).apply { orientation = LinearLayout.VERTICAL }, LinearLayout.LayoutParams(WC, WC).apply { leftMargin = dp(12) })
         col.addView(faceRow)
         val thr = prefs.getString("face_thr", "mid")
@@ -1443,9 +1503,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun startFaceCam(onScore: (Float, Boolean) -> Unit, fail: (String) -> Unit) {
+    private fun startFaceCam(compare: Boolean, onScore: (Float, Boolean) -> Unit, fail: (String) -> Unit, onPreview: ((Bitmap) -> Unit)?) {
         stopFaceCam()
-        val cam = FaceCam(this) frame@{ gray, w, h, rot ->
+        val prev: ((Bitmap) -> Unit)? = if (onPreview == null) null else { b: Bitmap -> runOnUiThread { onPreview(b) } }
+        val cam = FaceCam(this, prev) frame@{ gray, w, h, rot ->
+            if (!compare) return@frame
             val ref = faceRef()
             if (ref == null) { runOnUiThread { fail("Лицо на фото не найдено") }; return@frame }
             val (g, rw, rh) = FaceMatch.rotate(gray, w, h, rot)
@@ -1927,6 +1989,7 @@ class MainActivity : AppCompatActivity() {
         private val backBtn = TextView(c).apply { text = "Назад"; textSize = 16f; setTextColor(Color.WHITE); setPadding(dp(16), dp(12), dp(16), dp(12)) }
 
         private val scanDone = Runnable {
+            stopFaceCam()
             status.text = "Здравствуйте, ${prefs.getString("user", "Пользователь")}"
             ValueAnimator.ofFloat(0f, 1f).apply {
                 duration = 450
@@ -1944,11 +2007,13 @@ class MainActivity : AppCompatActivity() {
 
         private fun threshold() = when (prefs.getString("face_thr", "mid")) { "soft" -> 0.35f; "hard" -> 0.55f; else -> 0.45f }
 
-        private fun startCamera() {
-            startFaceCam({ sc, ok -> onFaceScore(sc, ok) }, { msg ->
+        /** live = true: кадры камеры показываются в кружке распознавания (стиль «С фото»). */
+        private fun startCamera(live: Boolean = false) {
+            val show: (Bitmap) -> Unit = { b -> if (state == 1) { iris.bitmap = b; iris.invalidate() } }
+            startFaceCam(verifying, { sc, ok -> onFaceScore(sc, ok) }, { msg ->
                 Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                 verifying = false          // камера недоступна: проверка превращается в имитацию
-            })
+            }, if (live) show else null)
         }
 
         fun onFaceScore(score: Float, found: Boolean) {
@@ -2122,10 +2187,9 @@ class MainActivity : AppCompatActivity() {
             matched = false; failed = false; streak = 0
             verifying = faceVerify()
             scanStart = SystemClock.uptimeMillis()
-            if (verifying) {
-                startCamera()
-                this@MainActivity.handler.postDelayed(poll, 120)
-            } else this@MainActivity.handler.postDelayed(scanDone, 2300)
+            if (verifying || canUseCamera()) startCamera(true)      // живая картинка с камеры в кружке
+            if (verifying) this@MainActivity.handler.postDelayed(poll, 120)
+            else this@MainActivity.handler.postDelayed(scanDone, 2300)
         }
 
         private fun updateDots() {
