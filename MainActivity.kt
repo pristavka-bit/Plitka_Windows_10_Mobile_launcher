@@ -1,4 +1,4 @@
-// Плитка: версия 7.1 (живая камера в кружке, запрос доступа к камере)
+// Плитка: версия 8.0 (строка состояния как в Windows 10 Mobile, выбор приложения для VPN)
 package com.example.plitka
 
 import android.animation.ValueAnimator
@@ -129,7 +129,7 @@ private const val ICON_ROT = "M4 8a8 8 0 0 1 14-3M20 4v4h-4M20 16a8 8 0 0 1-14 3
 private const val ICON_SET = "M4 7h10M18 7h2M4 17h2M10 17h10M16 4v6M8 14v6"
 
 /** Плитка центра действий: подпись, иконка, состояние (включено/нет) и действие по нажатию. */
-private class QTile(val label: String, val icon: String, val state: () -> Boolean, val tap: () -> Unit)
+private class QTile(val label: String, val icon: String, val state: () -> Boolean, val tap: () -> Unit, val hold: (() -> Unit)? = null)
 
 /** Иконка из SVG-пути в клетке 24×24 (обводка). */
 class GlyphView(c: Context, pathData: String) : View(c) {
@@ -154,14 +154,18 @@ private const val ICON_MUTE = "M18 16H5s2-2 2-7a5 5 0 0 1 8-4M13.7 20a2 2 0 0 1-
 
 private fun parsePath(d: String): Path = try { PathParser.createPathFromPathData(d) ?: Path() } catch (e: Exception) { Path() }
 
-/** Своя строка состояния: время слева; будильник, звук, сеть, Wi-Fi и заряд справа. */
+/** Своя строка состояния в стиле Windows 10 Mobile: сеть, Wi-Fi и данные слева; батарея и время справа. */
 class StatusBarView(c: Context) : View(c) {
     var timeText = ""
     var battery = 0
+    var charging = false
     var alarm = false
     var muted = false
     var wifi = true
+    var data = true
     var signal = 4
+    var dual = false
+    var sim2Absent = true
     var ink = Color.WHITE
     private val tp = Paint(Paint.ANTI_ALIAS_FLAG)
     private val ip = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -169,7 +173,6 @@ class StatusBarView(c: Context) : View(c) {
     private val tmp = Path()
     private val pAlarm = parsePath(ICON_ALARM)
     private val pMute = parsePath(ICON_MUTE)
-    private val pWifi = parsePath(ICON_WIFI)
 
     private fun glyph(cv: Canvas, path: Path, left: Float, cy: Float, size: Float) {
         m.setScale(size / 24f, size / 24f)
@@ -183,45 +186,111 @@ class StatusBarView(c: Context) : View(c) {
         cv.drawPath(tmp, ip)
     }
 
+    /** Маленькая цифра над значком: номер SIM-карты. */
+    private fun sup(cv: Canvas, x: Float, cy: Float, d: Float, t: String) {
+        tp.style = Paint.Style.FILL
+        tp.color = ink
+        tp.textSize = 8f * d
+        tp.typeface = Typeface.DEFAULT_BOLD
+        tp.textAlign = Paint.Align.LEFT
+        cv.drawText(t, x, cy - 2f * d, tp)
+    }
+
+    private fun bars(cv: Canvas, x0: Float, cy: Float, d: Float, level: Int, num: String): Float {
+        sup(cv, x0, cy, d, num)
+        var x = x0 + 6f * d
+        val filled = (level * 5 + 2) / 4
+        for (i in 0 until 5) {
+            val h = (3f + 2.2f * i) * d
+            ip.style = Paint.Style.FILL
+            ip.color = if (i < filled) ink else ColorUtils.setAlphaComponent(ink, 90)
+            cv.drawRect(RectF(x, cy + 6f * d - h, x + 2.6f * d, cy + 6f * d), ip)
+            x += 3.8f * d
+        }
+        return x + 7f * d
+    }
+
+    private fun noSim(cv: Canvas, x0: Float, cy: Float, d: Float, num: String): Float {
+        sup(cv, x0, cy, d, num)
+        val x = x0 + 6f * d
+        val card = Path()
+        card.moveTo(x, cy - 7f * d)
+        card.lineTo(x + 7f * d, cy - 7f * d)
+        card.lineTo(x + 11f * d, cy - 3f * d)
+        card.lineTo(x + 11f * d, cy + 7f * d)
+        card.lineTo(x, cy + 7f * d)
+        card.close()
+        ip.style = Paint.Style.STROKE
+        ip.strokeWidth = 1.3f * d
+        ip.strokeCap = Paint.Cap.ROUND
+        ip.color = ink
+        cv.drawPath(card, ip)
+        cv.drawCircle(x + 9f * d, cy + 5f * d, 4f * d, ip)
+        cv.drawLine(x + 6.2f * d, cy + 7.8f * d, x + 11.8f * d, cy + 2.2f * d, ip)
+        return x + 18f * d
+    }
+
+    private fun wifiIcon(cv: Canvas, x0: Float, cy: Float, d: Float): Float {
+        val cx = x0 + 14f * d
+        val by = cy + 6f * d
+        ip.style = Paint.Style.STROKE
+        ip.strokeWidth = 1.5f * d
+        ip.strokeCap = Paint.Cap.ROUND
+        ip.color = ink
+        for (r in floatArrayOf(5f * d, 9.5f * d, 14f * d)) cv.drawArc(RectF(cx - r, by - r, cx + r, by + r), 180f, 90f, false, ip)
+        ip.style = Paint.Style.FILL
+        cv.drawCircle(cx, by, 1.6f * d, ip)
+        return cx + 9f * d
+    }
+
+    private fun waves(cv: Canvas, x0: Float, cy: Float, d: Float): Float {
+        ip.style = Paint.Style.STROKE
+        ip.strokeWidth = 1.4f * d
+        ip.strokeCap = Paint.Cap.ROUND
+        ip.color = ink
+        for (k in 0..1) {
+            val y = cy - 2.5f * d + k * 6f * d
+            val w = Path()
+            w.moveTo(x0, y)
+            for (i in 0 until 4) w.rQuadTo(1.7f * d, if (i % 2 == 0) -3f * d else 3f * d, 3.4f * d, 0f)
+            cv.drawPath(w, ip)
+        }
+        return x0 + 13.6f * d + 9f * d
+    }
+
     override fun onDraw(cv: Canvas) {
         val d = resources.displayMetrics.density
         val cy = height / 2f
+        // справа: время (тонкий шрифт) и батарея-прямоугольник
         tp.style = Paint.Style.FILL
         tp.color = ink
-        tp.textSize = 15f * d
-        tp.typeface = Typeface.DEFAULT_BOLD
-        tp.textAlign = Paint.Align.LEFT
-        cv.drawText(timeText, 16f * d, cy - (tp.descent() + tp.ascent()) / 2f, tp)
-        var x = width - 16f * d
-        val bw = 26f * d
-        val bh = 13f * d
-        val body = RectF(x - 3f * d - bw, cy - bh / 2f, x - 3f * d, cy + bh / 2f)
-        ip.style = Paint.Style.FILL
-        ip.color = ColorUtils.setAlphaComponent(ink, 90)
-        cv.drawRoundRect(body, 3f * d, 3f * d, ip)
+        tp.textSize = 19f * d
+        tp.typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
+        tp.textAlign = Paint.Align.RIGHT
+        val tx = width - 14f * d
+        cv.drawText(timeText, tx, cy - (tp.descent() + tp.ascent()) / 2f, tp)
+        val br = tx - tp.measureText(timeText) - 14f * d
+        val bw = 22f * d
+        val bh = 11f * d
+        val body = RectF(br - bw, cy - bh / 2f, br, cy + bh / 2f)
+        ip.style = Paint.Style.STROKE
+        ip.strokeWidth = 1.4f * d
         ip.color = ink
-        val fill = RectF(body.left, body.top, body.left + bw * battery.coerceIn(0, 100) / 100f, body.bottom)
-        cv.drawRoundRect(fill, 3f * d, 3f * d, ip)
-        cv.drawRoundRect(RectF(body.right + d, cy - 3f * d, body.right + 3f * d, cy + 3f * d), d, d, ip)
-        tp.textAlign = Paint.Align.CENTER
-        tp.textSize = 9f * d
-        tp.color = Color.parseColor("#202124")
-        cv.drawText(battery.toString(), body.centerX(), cy - (tp.descent() + tp.ascent()) / 2f, tp)
-        x = body.left - 8f * d
-        if (wifi) { glyph(cv, pWifi, x - 16f * d, cy, 16f * d); x -= 22f * d }
-        val barW = 3f * d
-        val gapW = 1.5f * d
-        val sx = x - 4 * barW - 3 * gapW
-        for (i in 0 until 4) {
-            val h = (4f + 3f * i) * d
-            ip.style = Paint.Style.FILL
-            ip.color = if (i < signal) ink else ColorUtils.setAlphaComponent(ink, 90)
-            val l = sx + i * (barW + gapW)
-            cv.drawRoundRect(RectF(l, cy + 6f * d - h, l + barW, cy + 6f * d), d / 2f, d / 2f, ip)
-        }
-        x = sx - 8f * d
-        if (muted) { glyph(cv, pMute, x - 15f * d, cy, 15f * d); x -= 21f * d }
-        if (alarm) glyph(cv, pAlarm, x - 15f * d, cy, 15f * d)
+        cv.drawRect(body, ip)
+        ip.style = Paint.Style.FILL
+        cv.drawRect(RectF(br + 0.5f * d, cy - 2.5f * d, br + 2.5f * d, cy + 2.5f * d), ip)
+        val level = battery.coerceIn(0, 100) / 100f
+        ip.color = if (battery <= 15 && !charging) Color.rgb(230, 70, 60) else ink
+        val iw = bw - 5f * d
+        cv.drawRect(RectF(body.left + 2.5f * d, body.top + 2.5f * d, body.left + 2.5f * d + iw * level, body.bottom - 2.5f * d), ip)
+        // слева: SIM 1, SIM 2, Wi-Fi, данные, звук, будильник
+        var x = 14f * d
+        x = bars(cv, x, cy, d, signal, "1")
+        if (dual) x = if (sim2Absent) noSim(cv, x, cy, d, "2") else bars(cv, x, cy, d, signal, "2")
+        if (wifi) x = wifiIcon(cv, x, cy, d)
+        if (data) x = waves(cv, x, cy, d)
+        if (muted) { glyph(cv, pMute, x, cy, 14f * d); x += 20f * d }
+        if (alarm) glyph(cv, pAlarm, x, cy, 14f * d)
     }
 }
 
@@ -964,6 +1033,11 @@ class MainActivity : AppCompatActivity() {
         val air = try { Settings.Global.getInt(contentResolver, Settings.Global.AIRPLANE_MODE_ON, 0) == 1 } catch (e: Exception) { false }
         sb.signal = if (air) 0 else try { (getSystemService(TELEPHONY_SERVICE) as TelephonyManager).signalStrength?.level ?: 4 } catch (e: Exception) { 4 }
         sb.ink = if (wall || dark) Color.WHITE else Color.BLACK
+        sb.data = !air && (try { Settings.Global.getInt(contentResolver, "mobile_data", 1) != 0 } catch (e: Exception) { true })
+        val tm = try { getSystemService(TELEPHONY_SERVICE) as TelephonyManager } catch (e: Exception) { null }
+        sb.dual = try { tm != null && tm.phoneCount >= 2 } catch (e: Exception) { false }
+        sb.sim2Absent = try { tm != null && tm.getSimState(1) == TelephonyManager.SIM_STATE_ABSENT } catch (e: Exception) { true }
+        sb.charging = bi != null && bi.getIntExtra(BatteryManager.EXTRA_STATUS, -1).let { it == BatteryManager.BATTERY_STATUS_CHARGING || it == BatteryManager.BATTERY_STATUS_FULL }
         sb.invalidate()
     }
 
@@ -1209,6 +1283,61 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** Пробует открыть по очереди несколько страниц настроек (первая, что сработает). */
+    private fun startAny(vararg intents: Intent) {
+        for (i in intents) {
+            try { closePanel(); startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); return } catch (e: Exception) {}
+        }
+        Toast.makeText(this, "Не удалось открыть", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun vpnActive(): Boolean = try {
+        java.util.Collections.list(java.net.NetworkInterface.getNetworkInterfaces()).any {
+            it.isUp && (it.name.startsWith("tun") || it.name.startsWith("ppp") || it.name.startsWith("wg") || it.name.startsWith("tap"))
+        }
+    } catch (e: Exception) { false }
+
+    /** Нажатие на VPN: открывает выбранное приложение, а если оно не выбрано, то настройки VPN. */
+    private fun openVpn() {
+        val pkg = prefs.getString("vpn_pkg", null)
+        val i = if (pkg != null) packageManager.getLaunchIntentForPackage(pkg) else null
+        if (i != null) startAny(i) else startAny(Intent(Settings.ACTION_VPN_SETTINGS))
+    }
+
+    /** Удержание VPN: список VPN-приложений, выбор запоминается. */
+    private fun chooseVpnApp() {
+        val vpn = try { packageManager.queryIntentServices(Intent("android.net.VpnService"), 0).map { it.serviceInfo.packageName }.distinct() } catch (e: Exception) { emptyList() }
+        val vpnApps = apps.filter { it.pkg in vpn }
+        val names = ArrayList<CharSequence>()
+        names.add("Настройки VPN в Android")
+        vpnApps.forEach { names.add(it.label) }
+        names.add("Другое приложение…")
+        androidx.appcompat.app.AlertDialog.Builder(this).setTitle("VPN: что открывать по нажатию")
+            .setItems(names.toTypedArray()) { _, i ->
+                when {
+                    i == 0 -> {
+                        prefs.edit().remove("vpn_pkg").apply()
+                        Toast.makeText(this, "Будут открываться настройки VPN", Toast.LENGTH_SHORT).show()
+                    }
+                    i <= vpnApps.size -> {
+                        val a = vpnApps[i - 1]
+                        prefs.edit().putString("vpn_pkg", a.pkg).apply()
+                        Toast.makeText(this, "VPN: ${a.label}", Toast.LENGTH_SHORT).show()
+                    }
+                    else -> chooseAnyApp()
+                }
+            }.show()
+    }
+
+    private fun chooseAnyApp() {
+        val names = Array<CharSequence>(apps.size) { apps[it].label }
+        androidx.appcompat.app.AlertDialog.Builder(this).setTitle("Выберите приложение")
+            .setItems(names) { _, i ->
+                prefs.edit().putString("vpn_pkg", apps[i].pkg).apply()
+                Toast.makeText(this, "VPN: ${apps[i].label}", Toast.LENGTH_SHORT).show()
+            }.show()
+    }
+
     private fun quickTiles(): List<QTile> {
         fun gs(k: String, d: Int = 0) = try { Settings.Global.getInt(contentResolver, k, d) } catch (e: Exception) { d }
         fun ss(k: String, d: Int = 0) = try { Settings.System.getInt(contentResolver, k, d) } catch (e: Exception) { d }
@@ -1217,11 +1346,12 @@ class MainActivity : AppCompatActivity() {
             QTile("Экономия заряда", ICON_BATT, { (getSystemService(POWER_SERVICE) as PowerManager).isPowerSaveMode }, sysIntent(Settings.ACTION_BATTERY_SAVER_SETTINGS)),
             QTile("Фонарик", ICON_TORCH, { torchOn }, { toggleTorch() }),
             QTile("Заметка", ICON_NOTE, { false }, { startSafe(Intent("android.intent.action.CREATE_NOTE")) }),
-            QTile("VPN", ICON_VPN, { false }, sysIntent(Settings.ACTION_VPN_SETTINGS)),
+            QTile("VPN", ICON_VPN, { vpnActive() }, { openVpn() }, { chooseVpnApp() }),
             QTile("Геолокация", ICON_PIN, { (getSystemService(LOCATION_SERVICE) as LocationManager).isLocationEnabled }, sysIntent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)),
             QTile("Авиарежим", ICON_PLANE, { gs(Settings.Global.AIRPLANE_MODE_ON) == 1 }, sysIntent(Settings.ACTION_AIRPLANE_MODE_SETTINGS)),
             QTile("Камера", ICON_CAM, { false }, { startSafe(Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)) }),
-            QTile("Передача данных", ICON_DATA, { false }, sysIntent(Settings.ACTION_WIRELESS_SETTINGS)),
+            QTile("Передача данных", ICON_DATA, { gs("mobile_data", 1) != 0 && gs(Settings.Global.AIRPLANE_MODE_ON) != 1 },
+                { startAny(Intent(Settings.ACTION_DATA_ROAMING_SETTINGS), Intent(Settings.ACTION_WIRELESS_SETTINGS)) }),
             QTile("Хот-спот", ICON_HOT, { false }, sysIntent(Settings.ACTION_WIRELESS_SETTINGS)),
             QTile("Не беспокоить", ICON_MOON, { (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL }, sysIntent(Settings.ACTION_ZEN_MODE_PRIORITY_SETTINGS)),
             QTile("Автояркость", ICON_SUN, { ss(Settings.System.SCREEN_BRIGHTNESS_MODE) == 1 }, sysIntent(Settings.ACTION_DISPLAY_SETTINGS)),
@@ -1271,6 +1401,7 @@ class MainActivity : AppCompatActivity() {
                 setPadding(dp(10), 0, dp(6), dp(8))
             }, FrameLayout.LayoutParams(MP, WC, Gravity.BOTTOM))
             t.setOnClickListener { q.tap(); refreshPanel() }
+            t.setOnLongClickListener { val hd = q.hold; if (hd != null) { hd(); true } else false }
             grid.addView(t, GridLayout.LayoutParams().apply { width = w; height = (w * 0.92f).toInt(); setMargins(dp(2), dp(2), dp(2), dp(2)) })
             qViews.add(Pair(t, q))
         }
